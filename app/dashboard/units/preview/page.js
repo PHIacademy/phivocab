@@ -29,14 +29,19 @@ function PreviewUnit() {
   }, [unitId]);
 
   function histFor(drillType, itemKey) {
-    return localHist[`${drillType}:${itemKey}`] || [];
+    return localHist[`${drillType}:${itemKey}`]?.history || [];
+  }
+
+  function lastAttemptAt(drillType, itemKey) {
+    return localHist[`${drillType}:${itemKey}`]?.updatedAt || 0;
   }
 
   async function recordAttempt(drillType, itemKey, ok) {
+    const requiredStreak = drillType === 'blank' ? 3 : 5;
     const key = `${drillType}:${itemKey}`;
-    const prev = localHist[key] || [];
-    const hist = [...prev, ok].slice(-5);
-    setLocalHist((h) => ({ ...h, [key]: hist }));
+    const prev = localHist[key]?.history || [];
+    const hist = [...prev, ok].slice(-requiredStreak);
+    setLocalHist((h) => ({ ...h, [key]: { history: hist, updatedAt: Date.now() } }));
     return hist;
   }
 
@@ -49,6 +54,7 @@ function PreviewUnit() {
       onBack={() => router.push('/dashboard/units')}
       histFor={histFor}
       recordAttempt={recordAttempt}
+      lastAttemptAt={lastAttemptAt}
       readOnlyBanner="Teacher preview — your answers here aren't saved to any student's progress"
     />
   );

@@ -32,6 +32,7 @@ function UnitBuilderForm() {
   const [title, setTitle] = useState('');
   const [eyebrow, setEyebrow] = useState('');
   const [summary, setSummary] = useState('');
+  const [passage, setPassage] = useState('');
   const [order, setOrder] = useState(1);
   const [zhGloss, setZhGloss] = useState('');
   const [structNote, setStructNote] = useState('');
@@ -57,6 +58,7 @@ function UnitBuilderForm() {
       setTitle(data.title || '');
       setEyebrow(data.eyebrow || '');
       setSummary(data.summary || '');
+      setPassage(data.passage || '');
       setOrder(data.order || 1);
       setZhGloss(data.zh_gloss || '');
       setStructNote(data.struct_note || '');
@@ -94,6 +96,7 @@ function UnitBuilderForm() {
       title: title.trim(),
       eyebrow,
       summary,
+      passage,
       order: Number(order) || 0,
       zh_gloss: zhGloss,
       struct_note: structNote,
@@ -127,6 +130,14 @@ function UnitBuilderForm() {
           <Field label="Title"><input style={inputStyle} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Passage title" /></Field>
           <Field label="Eyebrow (small label above title)"><input style={inputStyle} value={eyebrow} onChange={(e) => setEyebrow(e.target.value)} /></Field>
           <Field label="Summary"><input style={inputStyle} value={summary} onChange={(e) => setSummary(e.target.value)} /></Field>
+          <Field label="Original passage (students can open this from a 📖 button, optional)">
+            <textarea
+              style={{ ...inputStyle, minHeight: 160, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.6 }}
+              value={passage}
+              onChange={(e) => setPassage(e.target.value)}
+              placeholder="Paste the full reading passage here…"
+            />
+          </Field>
           <div style={{ display: 'flex', gap: 10 }}>
             <Field label="Order (display sequence)"><input style={inputStyle} type="number" value={order} onChange={(e) => setOrder(e.target.value)} /></Field>
             <Field label="Cohort (blank = visible to everyone)">

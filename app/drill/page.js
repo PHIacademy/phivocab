@@ -49,10 +49,22 @@ export default function DrillPage() {
     return row ? row.history : [];
   }
 
+  // Backed by the persisted `updated_at` on the progress row, not local
+  // state — this is what makes the Chinese → English cooldown survive a
+  // page refresh instead of resetting every time the component remounts.
+  function lastAttemptAt(drillType, itemKey) {
+    if (!unit) return 0;
+    const row = allProgress.find((r) => r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey);
+    return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
+  }
+
   async function recordAttempt(drillType, itemKey, ok) {
+    // Fill-in-the-blank masters at a 3-in-a-row streak; recall (and
+    // anything else) stays at the original 5-in-a-row.
+    const requiredStreak = drillType === 'blank' ? 3 : 5;
     const prevHist = histFor(drillType, itemKey);
-    const hist = [...prevHist, ok].slice(-5);
-    const mastered = hist.length === 5 && hist.every((v) => v === true);
+    const hist = [...prevHist, ok].slice(-requiredStreak);
+    const mastered = hist.length === requiredStreak && hist.every((v) => v === true);
     const updatedAt = new Date().toISOString();
 
     await supabase.from('progress').upsert(
@@ -84,6 +96,7 @@ export default function DrillPage() {
       onBack={() => setUnit(null)}
       histFor={histFor}
       recordAttempt={recordAttempt}
+      lastAttemptAt={lastAttemptAt}
     />
   );
 }

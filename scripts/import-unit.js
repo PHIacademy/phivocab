@@ -8,6 +8,7 @@
 //     "title": "...",
 //     "eyebrow": "...",
 //     "summary": "...",
+//     "passage": "...",             // optional — the full original passage
 //     "order": 1,
 //     "cohort": null,              // cohort NAME (string) or null = all cohorts
 //     "createdBy": "teacher@example.com", // teacher email — sets created_by so
@@ -86,6 +87,7 @@ async function main() {
     title: unit.title,
     eyebrow: unit.eyebrow || '',
     summary: unit.summary || '',
+    passage: unit.passage || '',
     order: Number(unit.order) || 0,
     zh_gloss: unit.zhGloss || '',
     struct_note: unit.structNote || '',

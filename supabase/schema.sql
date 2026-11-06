@@ -29,6 +29,7 @@ create table units (
   "order" integer default 0,
   zh_gloss text,
   struct_note text,
+  passage text,                                  -- the full original reading passage
   words jsonb not null default '[]',             -- [{pos, word, def, zh, ex}]
   blanks jsonb not null default '[]',            -- [{sentence, answer}]
   structure_pieces jsonb not null default '[]',  -- [string]
