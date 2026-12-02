@@ -3,25 +3,11 @@
 // teacher's read-only unit preview. histFor/recordAttempt are passed in so
 // the caller decides whether attempts are persisted (students) or kept
 // purely in memory and thrown away (teacher preview).
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { BLANK_STREAK, RECALL_STREAK, isMastered, shuffle, trailingStreak } from '../lib/mastery';
 
-export function isMastered(hist, required = 5) {
-  return !!hist && hist.length === required && hist.every((v) => v === true);
-}
-export function shuffle(arr) {
-  return [...arr].sort(() => Math.random() - 0.5);
-}
-// How many consecutive correct attempts sit at the end of the history
-// right now (a wrong answer resets this to 0). Used to size the
-// fill-in-the-blank hint as the streak builds toward mastery.
-function trailingStreak(hist) {
-  let count = 0;
-  for (let i = (hist?.length || 0) - 1; i >= 0; i--) {
-    if (hist[i] === true) count++;
-    else break;
-  }
-  return count;
-}
+const EMPTY = [];
+
 function speak(text) {
   try {
     if (!('speechSynthesis' in window)) return;
@@ -33,10 +19,10 @@ function speak(text) {
   } catch (e) {}
 }
 
-export function Dots({ hist, slots = 5 }) {
+export function Dots({ hist, slots = RECALL_STREAK }) {
   const arr = hist || [];
   return (
-    <div style={{ display: 'flex', gap: 6 }}>
+    <div style={{ display: 'flex', gap: 6 }} aria-label={`${arr.filter(Boolean).length} of ${slots} correct in a row`}>
       {Array.from({ length: slots }, (_, i) => i).map((i) => (
         <span
           key={i}
@@ -50,10 +36,13 @@ export function Dots({ hist, slots = 5 }) {
   );
 }
 
-export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt, readOnlyBanner }) {
-  const words = unit.words || [];
-  const blanks = unit.blanks || [];
-  const pieces = (unit.structure_pieces || []).map((text, i) => ({ text, id: i }));
+export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt, readOnlyBanner, errorBanner }) {
+  const words = unit.words || EMPTY;
+  const blanks = unit.blanks || EMPTY;
+  const pieces = useMemo(
+    () => (unit.structure_pieces || []).map((text, i) => ({ text, id: i })),
+    [unit.structure_pieces]
+  );
   const [passageOpen, setPassageOpen] = useState(false);
 
   return (
@@ -80,6 +69,11 @@ export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt,
             {readOnlyBanner}
           </div>
         )}
+        {errorBanner && (
+          <div role="alert" style={{ fontSize: 13, fontWeight: 600, color: 'var(--bad)', border: '1px solid var(--bad)', padding: '8px 12px', borderRadius: 10, marginBottom: 10 }}>
+            ⚠ {errorBanner}
+          </div>
+        )}
         <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, letterSpacing: '.1em', textTransform: 'uppercase', color: 'var(--accent)' }}>
           {unit.eyebrow}
         </div>
@@ -99,7 +93,7 @@ export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt,
           pieces={pieces}
           zhGloss={unit.zh_gloss}
           structNote={unit.struct_note}
-          skeleton={unit.structure_skeleton || []}
+          skeleton={unit.structure_skeleton || EMPTY}
         />
       )}
     </main>
@@ -122,6 +116,9 @@ function PassageModal({ title, eyebrow, passage, onClose }) {
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         style={{
           background: 'var(--surface)', borderRadius: 16, border: '1px solid var(--line)',
@@ -176,16 +173,30 @@ const cardStyle = {
 };
 const btnStyle = { fontSize: 13.5, fontWeight: 600, borderRadius: 9, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink)', padding: '9px 14px' };
 const primaryBtn = { ...btnStyle, background: 'var(--accent)', borderColor: 'var(--accent)', color: '#fff' };
+// 16px so iOS Safari doesn't zoom the page when an input is focused.
+const answerInput = { flex: 1, minWidth: 0, fontSize: 16, padding: '8px 10px', borderRadius: 7, border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)' };
 
 function FlashcardDeck({ words }) {
   const [idx, setIdx] = useState(0);
   const [flipped, setFlipped] = useState(false);
   if (words.length === 0) return null;
-  const w = words[idx];
+  const safeIdx = Math.min(idx, words.length - 1);
+  const w = words[safeIdx];
+  const flip = () => setFlipped((f) => !f);
 
   return (
-    <Section title="Flashcards" right={`${idx + 1} / ${words.length}`}>
-      <div style={cardStyle} onClick={() => setFlipped(!flipped)}>
+    <Section title="Flashcards" right={`${safeIdx + 1} / ${words.length}`}>
+      <div
+        style={{ ...cardStyle, cursor: 'pointer' }}
+        onClick={flip}
+        role="button"
+        tabIndex={0}
+        aria-label={flipped ? 'Flashcard, showing meaning. Press to flip back.' : 'Flashcard, showing word. Press to reveal the meaning.'}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
+        }}
+      >
         {!flipped ? (
           <>
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', textTransform: 'uppercase' }}>{w.pos}</div>
@@ -209,9 +220,9 @@ function FlashcardDeck({ words }) {
         )}
       </div>
       <div style={{ display: 'flex', gap: 8 }}>
-        <button style={btnStyle} disabled={idx === 0} onClick={() => { setIdx(idx - 1); setFlipped(false); }}>← Prev</button>
-        <button style={primaryBtn} onClick={() => setFlipped(!flipped)}>Flip</button>
-        <button style={btnStyle} disabled={idx === words.length - 1} onClick={() => { setIdx(idx + 1); setFlipped(false); }}>Next →</button>
+        <button style={btnStyle} disabled={safeIdx === 0} onClick={() => { setIdx(safeIdx - 1); setFlipped(false); }}>← Prev</button>
+        <button style={primaryBtn} onClick={flip}>Flip</button>
+        <button style={btnStyle} disabled={safeIdx === words.length - 1} onClick={() => { setIdx(safeIdx + 1); setFlipped(false); }}>Next →</button>
       </div>
     </Section>
   );
@@ -221,7 +232,8 @@ function SayBtn({ word }) {
   return (
     <button
       onClick={(e) => { e.stopPropagation(); speak(word); }}
-      aria-label="Pronounce word"
+      onKeyDown={(e) => e.stopPropagation()}
+      aria-label={`Pronounce ${word}`}
       style={{ width: 34, height: 34, borderRadius: '50%', border: '1px solid var(--line)', background: 'var(--surface)' }}
     >
       🔊
@@ -238,24 +250,19 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   const [input, setInput] = useState('');
   const [feedback, setFeedback] = useState({ text: '', ok: null });
   const [hist, setHist] = useState([]);
-  // Cooldown is derived from the real last-attempt timestamp on the
-  // persisted progress row (via lastAttemptAt), not local component state —
-  // local state resets on every page refresh, which would let someone
-  // reload the page to instantly clear the cooldown and spam-check a word.
-  // Reading it from the server-backed data survives refreshes, tab closes,
-  // and navigating away and back.
+  const [busy, setBusy] = useState(false);
   const [, setTick] = useState(0);
 
-  useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 500);
-    return () => clearInterval(id);
-  }, []);
-
-  useEffect(() => {
-    const active = words.filter((w) => !isMastered(histFor('recall', w.word)));
+  function rebuild(excludeWord) {
+    const active = words.filter((x) => x.word !== excludeWord && !isMastered(histFor('recall', x.word), RECALL_STREAK));
     setActiveWords(active);
     setOrder(shuffle(active.map((_, i) => i)));
     setIdx(0);
+  }
+
+  useEffect(() => {
+    rebuild(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [words]);
 
   useEffect(() => {
@@ -264,15 +271,30 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
     if (w) setHist(histFor('recall', w.word));
     setInput('');
     setFeedback({ text: '', ok: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, order, activeWords]);
 
-  const masteredWordList = words.filter((w) => isMastered(histFor('recall', w.word)));
+  // Cooldown comes from the persisted last-attempt time (server-backed in the
+  // student view), so reloading the page can't clear it. We only re-render
+  // while a cooldown is actually running.
+  const w = activeWords[order[idx]];
+  const lastAttempt = w && lastAttemptAt ? lastAttemptAt('recall', w.word) : 0;
+  const cooldownRemaining = w ? Math.max(0, RECALL_COOLDOWN_MS - (Date.now() - (lastAttempt || 0))) : 0;
+  const onCooldown = cooldownRemaining > 0;
+
+  useEffect(() => {
+    if (cooldownRemaining <= 0) return;
+    const t = setTimeout(() => setTick((x) => x + 1), Math.min(cooldownRemaining, 1000) + 20);
+    return () => clearTimeout(t);
+  });
+
+  const masteredWordList = words.filter((x) => isMastered(histFor('recall', x.word), RECALL_STREAK));
   const masteredCount = masteredWordList.length;
   const recallSubtitle = (
     <>
       {words.length} words ({masteredCount} mastered)
       {masteredCount > 0 && (
-        <div style={{ marginTop: 2 }}>Mastered: {masteredWordList.map((w) => w.word).join(', ')}</div>
+        <div style={{ marginTop: 2 }}>Mastered: {masteredWordList.map((x) => x.word).join(', ')}</div>
       )}
     </>
   );
@@ -281,32 +303,28 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
     return (
       <Section title="Chinese → English" subtitle={recallSubtitle} right="">
         <div style={{ ...cardStyle, background: 'var(--good-soft)', border: '1px solid var(--good)', textAlign: 'center', color: 'var(--good)', fontWeight: 600 }}>
-          🎉 All words mastered — 5 correct in a row, every time.
+          🎉 All words mastered — {RECALL_STREAK} correct in a row, every time.
         </div>
       </Section>
     );
   }
-  if (activeWords.length === 0) return null;
-
-  const w = activeWords[order[idx]];
-  const lastAttempt = lastAttemptAt ? lastAttemptAt('recall', w.word) : 0;
-  const cooldownRemaining = Math.max(0, RECALL_COOLDOWN_MS - (Date.now() - (lastAttempt || 0)));
-  const onCooldown = cooldownRemaining > 0;
+  if (activeWords.length === 0 || !w) return null;
 
   async function check() {
-    if (onCooldown) return;
+    if (onCooldown || busy) return;
     const val = input.trim().toLowerCase();
-    const ok = val.length > 0 && val === w.word.toLowerCase();
+    if (val.length === 0) return; // an empty box isn't an attempt
+    const answers = [w.word, ...(w.alt || [])].map((a) => String(a).toLowerCase());
+    const ok = answers.includes(val);
+    setBusy(true);
     const newHist = await recordAttempt('recall', w.word, ok);
+    setBusy(false);
     setHist(newHist);
-    if (isMastered(newHist)) {
+    if (isMastered(newHist, RECALL_STREAK)) {
       setFeedback({ text: '✓ mastered — moving on…', ok: true });
-      setTimeout(() => {
-        const active = words.filter((x) => !isMastered(histFor('recall', x.word)));
-        setActiveWords(active);
-        setOrder(shuffle(active.map((_, i) => i)));
-        setIdx(0);
-      }, 800);
+      // Exclude this word explicitly: histFor() here is the closure from
+      // before the new attempt was saved and would still call it unmastered.
+      setTimeout(() => rebuild(w.word), 800);
     } else {
       setFeedback({ text: ok ? '✓ correct' : '✗ not quite', ok });
     }
@@ -315,21 +333,28 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   return (
     <Section title="Chinese → English" subtitle={recallSubtitle} right={`${idx + 1} / ${activeWords.length}`}>
       <div style={cardStyle}>
-        <div style={{ fontFamily: 'var(--font-display)', fontSize: 26, fontWeight: 600 }}>{w.zh}</div>
-        <Dots hist={hist} />
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ fontFamily: 'var(--font-display)', fontSize: 26, fontWeight: 600 }}>{w.zh}</div>
+          {w.pos && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', textTransform: 'uppercase' }}>{w.pos}</span>}
+        </div>
+        <Dots hist={hist} slots={RECALL_STREAK} />
         <div style={{ display: 'flex', gap: 8 }}>
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); check(); } }}
             placeholder="type the English word"
-            style={{ flex: 1, minWidth: 0, fontSize: 16, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)' }}
+            aria-label="English word"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            style={{ ...answerInput, fontSize: 16, padding: '10px 12px', borderRadius: 8 }}
           />
-          <button style={{ ...primaryBtn, opacity: onCooldown ? 0.5 : 1 }} onClick={check} disabled={onCooldown}>
+          <button style={primaryBtn} onClick={check} disabled={onCooldown || busy}>
             Check
           </button>
         </div>
-        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: onCooldown ? 'var(--muted)' : feedback.ok ? 'var(--good)' : feedback.ok === false ? 'var(--bad)' : 'transparent' }}>
+        <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: onCooldown ? 'var(--muted)' : feedback.ok ? 'var(--good)' : feedback.ok === false ? 'var(--bad)' : 'transparent' }}>
           {onCooldown ? 'Try another word for now, then come back to this one.' : feedback.text || ' '}
         </div>
       </div>
@@ -342,29 +367,31 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
 }
 
 const BLANK_BATCH_SIZE = 10;
-const BLANK_MASTERY_STREAK = 3;
 
 function BlankDrill({ blanks, histFor, recordAttempt }) {
   // `queue` holds the still-to-come items for this round (shuffled once,
-  // drawn without replacement); `batch` is the up-to-10 currently on
-  // screen. Clicking "Check all" scores the batch, then pulls the next
-  // batch straight off the queue until it's empty.
+  // drawn without replacement); `batch` is the up-to-10 currently on screen.
+  // "Check all" scores the batch and SHOWS the answers; the student then
+  // presses "Next" to move on, so feedback never disappears on a timer.
   const [queue, setQueue] = useState([]);
   const [batch, setBatch] = useState([]);
   const [values, setValues] = useState({});
   const [results, setResults] = useState({});
+  const [checked, setChecked] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [roundDone, setRoundDone] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
 
   function startRound() {
     const active = blanks
       .map((_, i) => i)
-      .filter((i) => !isMastered(histFor('blank', blanks[i].sentence), BLANK_MASTERY_STREAK));
+      .filter((i) => !isMastered(histFor('blank', blanks[i].sentence), BLANK_STREAK));
     const shuffled = shuffle(active);
     setBatch(shuffled.slice(0, BLANK_BATCH_SIZE));
     setQueue(shuffled.slice(BLANK_BATCH_SIZE));
     setValues({});
     setResults({});
+    setChecked(false);
     setRoundDone(false);
   }
 
@@ -373,7 +400,41 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [blanks]);
 
-  const masteredBlankList = blanks.filter((b) => isMastered(histFor('blank', b.sentence), BLANK_MASTERY_STREAK));
+  async function checkAll() {
+    if (checking || checked) return; // blocks double-clicks (would record every attempt twice)
+    setChecking(true);
+    const out = {};
+    for (const i of batch) {
+      const b = blanks[i];
+      const val = (values[i] || '').trim().toLowerCase();
+      if (val.length === 0) {
+        out[i] = { skipped: true };
+        continue;
+      }
+      const ok = val === b.answer.toLowerCase();
+      const hist = await recordAttempt('blank', b.sentence, ok);
+      out[i] = { ok, hist };
+    }
+    setResults(out);
+    setChecked(true);
+    setChecking(false);
+  }
+
+  function nextBatch() {
+    const upcoming = queue.slice(0, BLANK_BATCH_SIZE);
+    setValues({});
+    setResults({});
+    setChecked(false);
+    if (upcoming.length === 0) {
+      setBatch([]);
+      setRoundDone(true);
+    } else {
+      setBatch(upcoming);
+      setQueue(queue.slice(BLANK_BATCH_SIZE));
+    }
+  }
+
+  const masteredBlankList = blanks.filter((b) => isMastered(histFor('blank', b.sentence), BLANK_STREAK));
   const masteredCount = masteredBlankList.length;
   const blankSubtitle = (
     <>
@@ -385,8 +446,9 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
   );
 
   const allMastered = blanks.length > 0 && masteredCount === blanks.length;
+  const showingResults = checked && !checking;
 
-  if (allMastered) {
+  if (allMastered && !checked) {
     return (
       <Section title="Fill in the blank" subtitle={blankSubtitle} right="">
         <div style={{ background: 'var(--good-soft)', border: '1px solid var(--good)', borderRadius: 12, padding: 20, textAlign: 'center', color: 'var(--good)', fontWeight: 600 }}>
@@ -413,26 +475,10 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
     );
   }
 
-  async function checkAll() {
-    for (const i of batch) {
-      const b = blanks[i];
-      const val = (values[i] || '').trim().toLowerCase();
-      if (val.length === 0) continue;
-      const ok = val === b.answer.toLowerCase();
-      const hist = await recordAttempt('blank', b.sentence, ok);
-      setResults((r) => ({ ...r, [i]: { ok, hist } }));
-    }
-    const nextBatch = queue.slice(0, BLANK_BATCH_SIZE);
-    const rest = queue.slice(BLANK_BATCH_SIZE);
-    const queueWasEmpty = queue.length === 0;
-    setTimeout(() => {
-      setBatch(nextBatch);
-      setQueue(rest);
-      setValues({});
-      setResults({});
-      if (queueWasEmpty) setRoundDone(true);
-    }, 800);
-  }
+  const tally = Object.values(results).reduce(
+    (t, r) => ({ ok: t.ok + (r.ok ? 1 : 0), wrong: t.wrong + (r.skipped || r.ok ? 0 : 1), skipped: t.skipped + (r.skipped ? 1 : 0) }),
+    { ok: 0, wrong: 0, skipped: 0 }
+  );
 
   return (
     <Section title="Fill in the blank" subtitle={blankSubtitle} right={`${queue.length} left this round`}>
@@ -442,11 +488,12 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
           const r = results[i];
           const streak = trailingStreak(histFor('blank', b.sentence));
           const hintChars = streak === 0 ? 3 : streak === 1 ? 1 : 0;
+          const border = r && !r.skipped ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)';
           return (
             <div
               key={i}
               style={{
-                background: 'var(--surface)', border: '1px solid ' + (r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)'),
+                background: 'var(--surface)', border: '1px solid ' + border,
                 borderRadius: 12, padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 10,
               }}
             >
@@ -454,22 +501,40 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   value={values[i] || ''}
+                  disabled={checked}
+                  aria-label="Your answer"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
                   placeholder={hintChars > 0 ? b.answer.slice(0, hintChars) + '…' : '…'}
-                  style={{ flex: 1, minWidth: 0, fontSize: 15, padding: '8px 10px', borderRadius: 7, border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)' }}
+                  style={answerInput}
                 />
               </div>
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
-                {r ? (r.ok ? '✓ correct' : '✗ answer: ' + b.answer) : ' '}
+              <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.skipped ? 'var(--muted)' : r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
+                {r ? (r.skipped ? '— skipped (it will come back next round)' : r.ok ? '✓ correct' : '✗ answer: ' + b.answer) : ' '}
               </div>
-              <Dots hist={r ? r.hist : histFor('blank', b.sentence)} slots={BLANK_MASTERY_STREAK} />
+              <Dots hist={r && r.hist ? r.hist : histFor('blank', b.sentence)} slots={BLANK_STREAK} />
             </div>
           );
         })}
       </div>
+      {showingResults && (
+        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: 'var(--muted)' }}>
+          {tally.ok} correct · {tally.wrong} wrong{tally.skipped > 0 ? ` · ${tally.skipped} skipped` : ''}
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 8 }}>
-        <button style={primaryBtn} onClick={checkAll}>Check all</button>
-        <button style={btnStyle} onClick={() => { setValues({}); setResults({}); }}>Reset</button>
+        {!checked ? (
+          <>
+            <button style={primaryBtn} onClick={checkAll} disabled={checking}>{checking ? 'Checking…' : 'Check all'}</button>
+            <button style={btnStyle} disabled={checking} onClick={() => setValues({})}>Reset</button>
+          </>
+        ) : (
+          <button style={primaryBtn} onClick={nextBatch} disabled={checking}>
+            {queue.length > 0 ? `Next ${Math.min(BLANK_BATCH_SIZE, queue.length)} →` : 'Finish round'}
+          </button>
+        )}
       </div>
     </Section>
   );
@@ -508,12 +573,16 @@ function ReviewBlanks({ blanks, onClose }) {
             <div style={{ display: 'flex', gap: 8 }}>
               <input
                 value={values[i] || ''}
+                aria-label="Your answer"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
                 placeholder={b.answer.slice(0, 3) + '…'}
-                style={{ flex: 1, minWidth: 0, fontSize: 15, padding: '8px 10px', borderRadius: 7, border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)' }}
+                style={answerInput}
               />
             </div>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
+            <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
               {r ? (r.ok ? '✓ correct' : '✗ answer: ' + b.answer) : ' '}
             </div>
           </div>
@@ -530,9 +599,9 @@ function ReviewBlanks({ blanks, onClose }) {
 
 function StructureDrill({ pieces, zhGloss, structNote, skeleton }) {
   const [placed, setPlaced] = useState([]);
-  const [bank, setBank] = useState(shuffle(pieces.map((p) => p.id)));
+  const [bank, setBank] = useState(() => shuffle(pieces.map((p) => p.id)));
   const [feedback, setFeedback] = useState('');
-  const correctOrder = pieces.map((p) => p.id);
+  const correctTexts = pieces.map((p) => p.text);
 
   function place(id) {
     setPlaced([...placed, id]);
@@ -543,8 +612,9 @@ function StructureDrill({ pieces, zhGloss, structNote, skeleton }) {
     setFeedback('');
   }
   function check() {
-    const ok = placed.length === correctOrder.length && placed.every((v, i) => v === correctOrder[i]);
-    setFeedback(ok ? '✓ Correct order.' : placed.length < correctOrder.length ? `Keep going — ${correctOrder.length - placed.length} left.` : '✗ Not quite — remove a chip and try again.');
+    // Compare chunk TEXT, so two identical chunks swapped aren't marked wrong.
+    const ok = placed.length === correctTexts.length && placed.every((id, i) => pieces[id].text === correctTexts[i]);
+    setFeedback(ok ? '✓ Correct order.' : placed.length < correctTexts.length ? `Keep going — ${correctTexts.length - placed.length} left.` : '✗ Not quite — remove a chip and try again.');
   }
   function reset() {
     setPlaced([]);
@@ -552,7 +622,7 @@ function StructureDrill({ pieces, zhGloss, structNote, skeleton }) {
     setFeedback('');
   }
 
-  const chipStyle = { fontSize: 14, padding: '7px 12px', borderRadius: 8, background: 'var(--bg)', border: '1px solid var(--line)' };
+  const chipStyle = { fontSize: 14, padding: '7px 12px', borderRadius: 8, background: 'var(--bg)', border: '1px solid var(--line)', color: 'var(--ink)', textAlign: 'left' };
 
   return (
     <Section title="Build the sentence" right="structure drill">
@@ -567,19 +637,19 @@ function StructureDrill({ pieces, zhGloss, structNote, skeleton }) {
         <div style={{ minHeight: 48, border: '1px dashed var(--line)', borderRadius: 10, padding: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {placed.length === 0 && <span style={{ color: 'var(--muted)', fontSize: 13, fontStyle: 'italic' }}>Tap chips below to build the sentence here</span>}
           {placed.map((id) => (
-            <span key={id} style={chipStyle} onClick={() => remove(id)}>{pieces[id].text}</span>
+            <button type="button" key={id} style={chipStyle} onClick={() => remove(id)} aria-label={`Remove: ${pieces[id].text}`}>{pieces[id].text}</button>
           ))}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {bank.filter((id) => !placed.includes(id)).map((id) => (
-            <span key={id} style={chipStyle} onClick={() => place(id)}>{pieces[id].text}</span>
+            <button type="button" key={id} style={chipStyle} onClick={() => place(id)}>{pieces[id].text}</button>
           ))}
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button style={primaryBtn} onClick={check}>Check order</button>
           <button style={btnStyle} onClick={reset}>Reset</button>
         </div>
-        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: feedback.startsWith('✓') ? 'var(--good)' : 'var(--bad)' }}>{feedback}</div>
+        <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: feedback.startsWith('✓') ? 'var(--good)' : 'var(--bad)' }}>{feedback}</div>
       </div>
     </Section>
   );

@@ -1,13 +1,14 @@
 -- ========================================================================
 -- Vocab Drill Platform — schema + row-level security
--- Run this once in the Supabase SQL editor on a fresh project.
+-- Run this once in the Supabase SQL editor on a FRESH project.
+-- (Existing project? run migration-001-security-and-integrity.sql instead.)
 -- ========================================================================
 
 -- ---------- cohorts (classes / levels) ----------
 create table cohorts (
   id uuid primary key default gen_random_uuid(),
-  name text not null,                 -- e.g. "B1 Tuesday", "B2 Advanced"
-  teacher_id uuid references auth.users(id),
+  name text not null unique,          -- e.g. "B1 Tuesday", "B2 Advanced"
+  teacher_id uuid references auth.users(id) on delete set null,
   created_at timestamptz default now()
 );
 
@@ -16,7 +17,7 @@ create table profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   full_name text not null,
   role text not null check (role in ('student','teacher')),
-  cohort_id uuid references cohorts(id),
+  cohort_id uuid references cohorts(id) on delete set null,
   created_at timestamptz default now()
 );
 
@@ -30,12 +31,12 @@ create table units (
   zh_gloss text,
   struct_note text,
   passage text,                                  -- the full original reading passage
-  words jsonb not null default '[]',             -- [{pos, word, def, zh, ex}]
+  words jsonb not null default '[]',             -- [{pos, word, def, zh, ex, alt?}]
   blanks jsonb not null default '[]',            -- [{sentence, answer}]
   structure_pieces jsonb not null default '[]',  -- [string]
   structure_skeleton jsonb not null default '[]',-- [string]
   cohort_id uuid references cohorts(id),         -- null = visible to all cohorts
-  created_by uuid references auth.users(id),
+  created_by uuid references auth.users(id) on delete set null,
   created_at timestamptz default now(),
   updated_at timestamptz default now()
 );
@@ -47,7 +48,7 @@ create table progress (
   unit_id text not null references units(id) on delete cascade,
   drill_type text not null check (drill_type in ('recall','blank')),
   item_key text not null,             -- the word (recall) or sentence (blank)
-  history jsonb not null default '[]',-- last up to 5 booleans, oldest first
+  history jsonb not null default '[]',-- last N booleans, oldest first (N=5 recall, 3 blank)
   mastered_at timestamptz,
   updated_at timestamptz default now(),
   unique (user_id, unit_id, drill_type, item_key)
@@ -111,34 +112,44 @@ create policy "a person reads their own profile"
   on profiles for select
   using (id = auth.uid());
 
-create policy "a person updates their own profile"
-  on profiles for update
-  using (id = auth.uid());
-
 create policy "teachers read profiles in their cohort"
   on profiles for select
   using (is_teacher() and teaches_cohort(cohort_id));
 
--- Profile rows are created by the provisioning script using the
--- service_role key, which bypasses RLS — no insert policy needed for
--- ordinary users.
+-- Profile rows are created AND changed only by the provisioning script using
+-- the service_role key, which bypasses RLS. There is deliberately NO update
+-- policy: otherwise a student could set their own role to 'teacher'.
 
 -- ---------- units ----------
-create policy "everyone signed in reads units"
+create policy "read units for my cohort"
   on units for select
-  using (auth.uid() is not null);
+  using (
+    cohort_id is null
+    or cohort_id = (select cohort_id from profiles where id = auth.uid())
+    or is_teacher()
+  );
 
 create policy "teachers create units"
   on units for insert
-  with check (is_teacher());
+  with check (
+    is_teacher()
+    and created_by = auth.uid()
+    and (cohort_id is null or teaches_cohort(cohort_id))
+  );
 
+-- Units with no owner (imported without createdBy) are editable by any teacher.
 create policy "teachers update their own units"
   on units for update
-  using (is_teacher() and created_by = auth.uid());
+  using (is_teacher() and (created_by = auth.uid() or created_by is null))
+  with check (
+    is_teacher()
+    and (created_by = auth.uid() or created_by is null)
+    and (cohort_id is null or teaches_cohort(cohort_id))
+  );
 
 create policy "teachers delete their own units"
   on units for delete
-  using (is_teacher() and created_by = auth.uid());
+  using (is_teacher() and (created_by = auth.uid() or created_by is null));
 
 -- ---------- progress ----------
 create policy "a student manages their own progress"
@@ -154,3 +165,23 @@ create policy "teachers read progress for their cohort's students"
       where p.cohort_id in (select id from cohorts where teacher_id = auth.uid())
     )
   );
+
+-- ---------- dashboard aggregate ----------
+-- One row per student (attempted / mastered item counts). SECURITY INVOKER, so
+-- the caller's RLS applies and a teacher only sees their own cohorts.
+create or replace function cohort_mastery(target_cohort uuid)
+returns table (user_id uuid, attempted bigint, mastered bigint)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  select p.user_id,
+         count(*)                                    as attempted,
+         count(*) filter (where p.mastered_at is not null) as mastered
+  from progress p
+  where p.user_id in (
+    select id from profiles where cohort_id = target_cohort and role = 'student'
+  )
+  group by p.user_id;
+$$;

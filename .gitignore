@@ -3,5 +3,8 @@ node_modules
 .env
 .env.local
 *.local
-scripts/roster.example.csv
+# Real class rosters contain students' names and emails — never commit them.
+# The dummy scripts/roster.example.csv IS committed.
+scripts/roster*.csv
+!scripts/roster.example.csv
 images/original/

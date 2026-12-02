@@ -6,15 +6,32 @@ import { supabaseBrowser } from '../../../lib/supabaseBrowser';
 export default function UnitsListPage() {
   const supabase = useRef(supabaseBrowser()).current;
   const [units, setUnits] = useState(null);
+  const [error, setError] = useState('');
+  const [deleting, setDeleting] = useState(null);
 
   useEffect(() => {
-    supabase.from('units').select('*').order('order', { ascending: true }).then(({ data }) => setUnits(data || []));
+    supabase.from('units').select('*').order('order', { ascending: true }).then(({ data, error }) => {
+      if (error) setError('Could not load units: ' + error.message);
+      setUnits(data || []);
+    });
   }, []);
 
-  async function remove(id) {
-    if (!confirm('Delete this unit? This cannot be undone.')) return;
-    await supabase.from('units').delete().eq('id', id);
-    setUnits((u) => u.filter((x) => x.id !== id));
+  async function remove(u) {
+    const ok = confirm(
+      `Delete "${u.title}" (${u.id})?\n\nThis also permanently erases every student's progress on this unit. It cannot be undone.`
+    );
+    if (!ok) return;
+    setError('');
+    setDeleting(u.id);
+    // .select() returns the deleted rows, so we can tell "RLS blocked it
+    // (0 rows)" apart from a real delete — the old code reported success either way.
+    const { data, error } = await supabase.from('units').delete().eq('id', u.id).select('id');
+    setDeleting(null);
+    if (error) return setError('Delete failed: ' + error.message);
+    if (!data || data.length === 0) {
+      return setError(`"${u.title}" was not deleted — you don't have permission to delete this unit.`);
+    }
+    setUnits((list) => list.filter((x) => x.id !== u.id));
   }
 
   if (!units) return <main style={{ padding: 32, color: 'var(--muted)' }}>Loading…</main>;
@@ -34,7 +51,8 @@ export default function UnitsListPage() {
         </Link>
       </div>
 
-      {units.length === 0 && <p style={{ color: 'var(--muted)' }}>No units yet — create the first one.</p>}
+      {error && <p role="alert" style={{ color: 'var(--bad)', fontSize: 13 }}>{error}</p>}
+      {units.length === 0 && !error && <p style={{ color: 'var(--muted)' }}>No units yet — create the first one.</p>}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {units.map((u) => (
@@ -46,9 +64,11 @@ export default function UnitsListPage() {
               </div>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
-              <Link href={`/dashboard/units/preview?id=${u.id}`} style={{ fontSize: 13, color: 'var(--accent)' }}>Preview</Link>
-              <Link href={`/dashboard/units/new?edit=${u.id}`} style={{ fontSize: 13, color: 'var(--accent)' }}>Edit</Link>
-              <button onClick={() => remove(u.id)} style={{ fontSize: 13, color: 'var(--bad)', background: 'none', border: 'none' }}>Delete</button>
+              <Link href={`/dashboard/units/preview?id=${encodeURIComponent(u.id)}`} style={{ fontSize: 13, color: 'var(--accent)' }}>Preview</Link>
+              <Link href={`/dashboard/units/new?edit=${encodeURIComponent(u.id)}`} style={{ fontSize: 13, color: 'var(--accent)' }}>Edit</Link>
+              <button onClick={() => remove(u)} disabled={deleting === u.id} style={{ fontSize: 13, color: 'var(--bad)', background: 'none', border: 'none' }}>
+                {deleting === u.id ? 'Deleting…' : 'Delete'}
+              </button>
             </div>
           </div>
         ))}

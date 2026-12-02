@@ -1,15 +1,12 @@
 'use client';
-import { useRouter } from 'next/navigation';
 import { supabaseBrowser } from '../lib/supabaseBrowser';
 
 export default function SignOutButton() {
-  const router = useRouter();
-
   async function signOut() {
     const supabase = supabaseBrowser();
     await supabase.auth.signOut();
-    router.push('/login');
-    router.refresh();
+    // Hard navigation so middleware/server components drop the old session.
+    window.location.assign('/login');
   }
 
   return (

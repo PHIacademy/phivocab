@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { supabaseBrowser } from '../../lib/supabaseBrowser';
+import { isMastered, nextHistory, requiredStreak } from '../../lib/mastery';
 import SignOutButton from '../SignOutButton';
 import { UnitDrill } from '../UnitDrill';
 
@@ -16,25 +17,34 @@ export default function DrillPage() {
   const [fullName, setFullName] = useState('');
   const [units, setUnits] = useState(null);
   const [unit, setUnit] = useState(null);
+  const [loadError, setLoadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [progressLoaded, setProgressLoaded] = useState(false);
   // All progress rows for this student, across every unit — used both to
   // render per-unit stats on the unit list and as the source for the open
   // unit's drills, so we only ever fetch progress once per page load.
   const [allProgress, setAllProgress] = useState([]);
 
   useEffect(() => {
-    supabase.auth.getUser().then(async ({ data }) => {
+    (async () => {
+      const { data } = await supabase.auth.getUser();
       const uid = data.user?.id || null;
       setUserId(uid);
       if (!uid) return;
-      const { data: profile } = await supabase.from('profiles').select('full_name').eq('id', uid).single();
+      const [{ data: profile }, { data: rows, error }] = await Promise.all([
+        supabase.from('profiles').select('full_name').eq('id', uid).maybeSingle(),
+        supabase.from('progress').select('*').eq('user_id', uid),
+      ]);
       setFullName(profile?.full_name || '');
-      const { data: rows } = await supabase.from('progress').select('*').eq('user_id', uid);
+      if (error) setLoadError('Could not load your progress. Please refresh the page.');
       setAllProgress(rows || []);
-    });
+      setProgressLoaded(true);
+    })();
   }, []);
 
   useEffect(() => {
-    supabase.from('units').select('*').order('order', { ascending: true }).then(({ data }) => {
+    supabase.from('units').select('*').order('order', { ascending: true }).then(({ data, error }) => {
+      if (error) setLoadError('Could not load units. Please refresh the page.');
       setUnits(data || []);
     });
   }, []);
@@ -43,9 +53,13 @@ export default function DrillPage() {
     return allProgress.filter((r) => r.unit_id === unitId);
   }
 
+  function findRow(drillType, itemKey) {
+    if (!unit) return null;
+    return allProgress.find((r) => r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey) || null;
+  }
+
   function histFor(drillType, itemKey) {
-    if (!unit) return [];
-    const row = allProgress.find((r) => r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey);
+    const row = findRow(drillType, itemKey);
     return row ? row.history : [];
   }
 
@@ -53,21 +67,17 @@ export default function DrillPage() {
   // state — this is what makes the Chinese → English cooldown survive a
   // page refresh instead of resetting every time the component remounts.
   function lastAttemptAt(drillType, itemKey) {
-    if (!unit) return 0;
-    const row = allProgress.find((r) => r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey);
+    const row = findRow(drillType, itemKey);
     return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
   }
 
   async function recordAttempt(drillType, itemKey, ok) {
-    // Fill-in-the-blank masters at a 3-in-a-row streak; recall (and
-    // anything else) stays at the original 5-in-a-row.
-    const requiredStreak = drillType === 'blank' ? 3 : 5;
     const prevHist = histFor(drillType, itemKey);
-    const hist = [...prevHist, ok].slice(-requiredStreak);
-    const mastered = hist.length === requiredStreak && hist.every((v) => v === true);
+    const hist = nextHistory(prevHist, ok, drillType);
+    const mastered = isMastered(hist, requiredStreak(drillType));
     const updatedAt = new Date().toISOString();
 
-    await supabase.from('progress').upsert(
+    const { error } = await supabase.from('progress').upsert(
       {
         user_id: userId,
         unit_id: unit.id,
@@ -80,6 +90,14 @@ export default function DrillPage() {
       { onConflict: 'user_id,unit_id,drill_type,item_key' }
     );
 
+    if (error) {
+      // Don't pretend it worked: keep local state as it was and tell the student.
+      console.error('progress save failed', error.message);
+      setSaveError("Your last answer couldn't be saved. Check your connection and try again.");
+      return prevHist;
+    }
+    setSaveError('');
+
     setAllProgress((rows) => {
       const others = rows.filter((r) => !(r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey));
       return [...others, { unit_id: unit.id, drill_type: drillType, item_key: itemKey, history: hist, mastered_at: mastered ? updatedAt : null, updated_at: updatedAt }];
@@ -87,16 +105,21 @@ export default function DrillPage() {
     return hist;
   }
 
-  if (!units) return <Centered>Loading…</Centered>;
-  if (!unit) return <UnitList units={units} fullName={fullName} progressForUnit={progressForUnit} onOpen={setUnit} />;
+  if (!units || !progressLoaded) {
+    return <Centered>{loadError || 'Loading…'}</Centered>;
+  }
+  if (!unit) {
+    return <UnitList units={units} fullName={fullName} progressForUnit={progressForUnit} onOpen={setUnit} loadError={loadError} />;
+  }
 
   return (
     <UnitDrill
       unit={unit}
-      onBack={() => setUnit(null)}
+      onBack={() => { setSaveError(''); setUnit(null); }}
       histFor={histFor}
       recordAttempt={recordAttempt}
       lastAttemptAt={lastAttemptAt}
+      errorBanner={saveError}
     />
   );
 }
@@ -105,7 +128,7 @@ function Centered({ children }) {
   return <main style={{ maxWidth: 640, margin: '60px auto', padding: '0 16px', textAlign: 'center', color: 'var(--muted)' }}>{children}</main>;
 }
 
-function UnitList({ units, fullName, progressForUnit, onOpen }) {
+function UnitList({ units, fullName, progressForUnit, onOpen, loadError }) {
   return (
     <main style={{ maxWidth: 640, margin: '0 auto', padding: '32px 16px' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 6 }}>
@@ -115,7 +138,8 @@ function UnitList({ units, fullName, progressForUnit, onOpen }) {
       <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 20 }}>
         Tap a unit to open its drills.
       </p>
-      {units.length === 0 && (
+      {loadError && <p role="alert" style={{ color: 'var(--bad)', fontSize: 13 }}>{loadError}</p>}
+      {units.length === 0 && !loadError && (
         <p style={{ color: 'var(--muted)' }}>No units yet — ask your teacher to add one.</p>
       )}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -125,9 +149,11 @@ function UnitList({ units, fullName, progressForUnit, onOpen }) {
           const blankCount = (u.blanks || []).length;
           const masteredWords = rows.filter((r) => r.drill_type === 'recall' && r.mastered_at).length;
           const masteredBlanks = rows.filter((r) => r.drill_type === 'blank' && r.mastered_at).length;
+          // Compare as timestamps: the client writes "…Z", Postgres returns "+00:00".
           const lastTrial = rows.reduce((latest, r) => {
             if (!r.updated_at) return latest;
-            return !latest || r.updated_at > latest ? r.updated_at : latest;
+            const t = new Date(r.updated_at).getTime();
+            return latest === null || t > latest ? t : latest;
           }, null);
 
           return (
@@ -144,7 +170,7 @@ function UnitList({ units, fullName, progressForUnit, onOpen }) {
                 {wordCount} words ({masteredWords} mastered) · {blankCount} blanks ({masteredBlanks} mastered) · {u.eyebrow}
               </div>
               <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
-                {lastTrial ? `Last trial: ${fmtDate(lastTrial)}` : 'Not attempted yet'}
+                {lastTrial ? `Last trial: ${fmtDate(new Date(lastTrial).toISOString())}` : 'Not attempted yet'}
               </div>
             </button>
           );

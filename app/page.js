@@ -3,15 +3,14 @@ import { supabaseServer } from '../lib/supabaseServer';
 
 export default async function Home() {
   const supabase = supabaseServer();
-  const { data: { session } } = await supabase.auth.getSession();
+  // getUser() re-validates the token; getSession() alone only reads the cookie.
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
-  if (!session) redirect('/login');
+  if (!user) redirect('/login');
 
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('role')
-    .eq('id', session.user.id)
-    .single();
+  const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).maybeSingle();
 
   redirect(profile?.role === 'teacher' ? '/dashboard' : '/drill');
 }
