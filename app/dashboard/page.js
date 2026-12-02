@@ -1,166 +1,209 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { supabaseBrowser } from '../../lib/supabaseBrowser';
+import {
+  BLANK_MASTERY_STREAK,
+  RECALL_MASTERY_STREAK,
+  trailingStreak,
+} from '../../lib/drillConstants';
 import SignOutButton from '../SignOutButton';
+import { StreakStrip } from '../StreakStrip';
+
+async function fetchAllProgressForUsers(supabase, userIds) {
+  if (!userIds.length) return [];
+  const PAGE = 1000;
+  let all = [];
+  let from = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from('progress')
+      .select('*')
+      .in('user_id', userIds)
+      .range(from, from + PAGE - 1);
+    if (error || !data || data.length === 0) break;
+    all = all.concat(data);
+    if (data.length < PAGE) break;
+    from += PAGE;
+  }
+  return all;
+}
 
 export default function DashboardPage() {
-  const supabase = useRef(supabaseBrowser()).current;
+  const router = useRouter();
+  const supabase = supabaseBrowser();
   const [me, setMe] = useState(null);
   const [cohorts, setCohorts] = useState(null);
   const [units, setUnits] = useState([]);
   const [activeCohort, setActiveCohort] = useState(null);
   const [students, setStudents] = useState([]);
-  const [summary, setSummary] = useState({}); // userId -> { attempted, mastered }
+  const [progressByUser, setProgressByUser] = useState({});
   const [selectedStudent, setSelectedStudent] = useState(null);
-  const [detailRows, setDetailRows] = useState(null);
-  const [error, setError] = useState('');
 
   useEffect(() => {
     let active = true;
     (async () => {
-      // Wait for the session to load from storage before any RLS-protected
-      // query — otherwise the first request can go out as anon and come back empty.
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session || !active) return;
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user || !active) return;
 
-      const [profileRes, cohortRes, unitRes] = await Promise.all([
-        supabase.from('profiles').select('full_name').eq('id', session.user.id).maybeSingle(),
-        supabase.from('cohorts').select('*').order('name', { ascending: true }),
-        supabase.from('units').select('id,title,cohort_id,words,blanks'),
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('full_name, role')
+        .eq('id', user.id)
+        .single();
+
+      if (!active) return;
+      if (profile?.role !== 'teacher') {
+        router.replace('/drill');
+        return;
+      }
+
+      const [{ data: cohortRows }, { data: unitRows }] = await Promise.all([
+        supabase.from('cohorts').select('*'),
+        supabase.from('units').select('*').order('order', { ascending: true }),
       ]);
       if (!active) return;
-      if (cohortRes.error) setError('Could not load cohorts: ' + cohortRes.error.message);
-      if (unitRes.error) setError('Could not load units: ' + unitRes.error.message);
 
-      setMe({ email: session.user.email, full_name: profileRes.data?.full_name || '' });
-      setUnits(unitRes.data || []);
-      const rows = cohortRes.data || [];
-      setCohorts(rows);
-      if (rows.length) setActiveCohort(rows[0]);
+      setMe({ email: user.email, full_name: profile?.full_name || '' });
+      setUnits(unitRows || []);
+      setCohorts(cohortRows || []);
+      if (cohortRows && cohortRows.length) setActiveCohort(cohortRows[0]);
     })();
     return () => { active = false; };
-  }, []);
+  }, [supabase, router]);
 
   useEffect(() => {
     if (!activeCohort) return;
-    let active = true; // ignore the response if the teacher already switched cohort
-    setStudents([]);
-    setSummary({});
-    setSelectedStudent(null);
+    let active = true;
     (async () => {
-      const { data: list, error: studentErr } = await supabase
-        .from('profiles').select('*').eq('cohort_id', activeCohort.id).eq('role', 'student').order('full_name', { ascending: true });
-      if (!active) return;
-      if (studentErr) return setError('Could not load students: ' + studentErr.message);
-      setStudents(list || []);
-      if (!list || list.length === 0) return;
+      const { data } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('cohort_id', activeCohort.id)
+        .eq('role', 'student');
 
-      // One aggregated row per student (see cohort_mastery in schema.sql),
-      // not every progress row — avoids the silent 1,000-row API cap.
-      const { data: agg, error: rpcErr } = await supabase.rpc('cohort_mastery', { target_cohort: activeCohort.id });
       if (!active) return;
-      if (rpcErr) {
-        return setError(
-          'Could not load progress summary: ' + rpcErr.message +
-          ' (If this says the function does not exist, run supabase/migration-001-security-and-integrity.sql.)'
-        );
+      const list = data || [];
+      setStudents(list);
+      setSelectedStudent(null);
+
+      if (list.length === 0) {
+        setProgressByUser({});
+        return;
       }
-      const map = {};
-      (agg || []).forEach((r) => { map[r.user_id] = { attempted: Number(r.attempted), mastered: Number(r.mastered) }; });
-      setSummary(map);
+
+      const ids = list.map((s) => s.id);
+      const rows = await fetchAllProgressForUsers(supabase, ids);
+      if (!active) return;
+
+      const grouped = {};
+      rows.forEach((r) => {
+        grouped[r.user_id] = grouped[r.user_id] || [];
+        grouped[r.user_id].push(r);
+      });
+      setProgressByUser(grouped);
     })();
     return () => { active = false; };
-  }, [activeCohort]);
+  }, [activeCohort, supabase]);
 
-  useEffect(() => {
-    if (!selectedStudent) { setDetailRows(null); return; }
-    let active = true;
-    setDetailRows(null);
-    supabase.from('progress').select('*').eq('user_id', selectedStudent.id).then(({ data, error }) => {
-      if (!active) return;
-      if (error) setError('Could not load progress detail: ' + error.message);
-      setDetailRows(data || []);
-    });
-    return () => { active = false; };
-  }, [selectedStudent]);
+  const visibleUnits = activeCohort
+    ? units.filter((u) => !u.cohort_id || u.cohort_id === activeCohort.id)
+    : units;
 
-  // Units this cohort can see = all-cohort units + units assigned to it.
-  const visibleUnits = units.filter((u) => !u.cohort_id || u.cohort_id === activeCohort?.id);
-  const totalItems = visibleUnits.reduce((n, u) => n + (u.words || []).length + (u.blanks || []).length, 0);
+  const totalVisibleItems = visibleUnits.reduce(
+    (sum, u) => sum + (u.words || []).length + (u.blanks || []).length,
+    0
+  );
 
-  // mastered ÷ everything the student could master (not just what they've tried).
-  function masteryInfo(userId) {
-    const s = summary[userId];
-    if (!s || s.attempted === 0) return null;
-    return { pct: totalItems > 0 ? Math.min(100, Math.round((s.mastered / totalItems) * 100)) : null, ...s };
+  function masteryPct(userId) {
+    const rows = progressByUser[userId] || [];
+    if (rows.length === 0) return null;
+    if (totalVisibleItems === 0) return 0;
+    const visibleIds = new Set(visibleUnits.map((u) => u.id));
+    const mastered = rows.filter((r) => visibleIds.has(r.unit_id) && r.mastered_at).length;
+    return Math.min(100, Math.round((mastered / totalVisibleItems) * 100));
   }
 
   if (!cohorts) return <main style={{ padding: 32, color: 'var(--muted)' }}>Loading…</main>;
 
   return (
-    <main style={{ maxWidth: 960, margin: '0 auto', padding: '32px 16px 60px' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 10 }}>
+    <main style={{ maxWidth: 920, margin: '0 auto', padding: '28px 16px 60px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h1 style={{ fontSize: 26, margin: '0 0 4px' }}>Teacher Dashboard</h1>
-          <p style={{ color: 'var(--muted)', fontSize: 14, margin: '0 0 2px' }}>Roster and mastery progress by cohort.</p>
-          {me && (
-            <p style={{ color: 'var(--muted)', fontSize: 13, margin: 0 }}>
-              Signed in as <strong>{me.full_name}</strong> &lt;{me.email}&gt;
-            </p>
-          )}
+          <h1 style={{ fontSize: 22, fontWeight: 500, margin: '0 0 2px' }}>Teacher Dashboard</h1>
+          <p style={{ color: 'var(--muted)', fontSize: 13, margin: 0 }}>
+            Roster and mastery by cohort{me?.full_name ? ` · ${me.full_name}` : ''}
+          </p>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <Link href="/dashboard/units" style={{ ...linkBtn }}>Manage units →</Link>
+          <Link href="/dashboard/units" className="pv-btn pv-btn-primary pv-btn-sm">
+            Manage units →
+          </Link>
           <SignOutButton />
         </div>
       </div>
 
-      {error && <p role="alert" style={{ color: 'var(--bad)', fontSize: 13 }}>{error}</p>}
-
       {cohorts.length === 0 ? (
-        <p style={{ color: 'var(--muted)' }}>No cohorts yet. Create one in Supabase or ask your admin.</p>
+        <p style={{ color: 'var(--muted)', fontSize: 14 }}>No cohorts yet. Create one in Supabase or via provisioning.</p>
       ) : (
         <>
-          <p style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: 0.4, margin: '0 0 8px' }}>
-            Your cohorts ({cohorts.length})
-          </p>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
-            {cohorts.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => setActiveCohort(c)}
-                aria-pressed={activeCohort?.id === c.id}
-                style={{
-                  padding: '8px 14px', borderRadius: 999, fontSize: 13.5, fontWeight: 600,
-                  border: '1px solid ' + (activeCohort?.id === c.id ? 'var(--accent)' : 'var(--line)'),
-                  background: activeCohort?.id === c.id ? 'var(--accent)' : 'var(--surface)',
-                  color: activeCohort?.id === c.id ? '#fff' : 'var(--ink)',
-                }}
-              >
-                {c.name}
-              </button>
-            ))}
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
+            {cohorts.map((c) => {
+              const on = activeCohort?.id === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setActiveCohort(c)}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: 4,
+                    fontSize: 13,
+                    fontWeight: 500,
+                    border: '1px solid ' + (on ? 'var(--accent)' : 'var(--line)'),
+                    background: on ? 'var(--accent)' : 'var(--surface)',
+                    color: on ? 'var(--onaccent)' : 'var(--ink)',
+                  }}
+                >
+                  {c.name}
+                </button>
+              );
+            })}
           </div>
 
           <div className={selectedStudent ? 'dashGrid dashGrid--split' : 'dashGrid'}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {students.length === 0 && <p style={{ color: 'var(--muted)', fontSize: 14 }}>No students in this cohort yet.</p>}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {students.length === 0 && (
+                <p style={{ color: 'var(--muted)', fontSize: 14 }}>No students in this cohort yet.</p>
+              )}
               {students.map((s) => {
-                const info = masteryInfo(s.id);
+                const pct = masteryPct(s.id);
+                const selected = selectedStudent?.id === s.id;
                 return (
                   <button
                     key={s.id}
+                    type="button"
                     onClick={() => setSelectedStudent(s)}
+                    className="pv-card"
                     style={{
-                      textAlign: 'left', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8,
-                      background: 'var(--surface)', border: '1px solid ' + (selectedStudent?.id === s.id ? 'var(--accent)' : 'var(--line)'),
-                      borderRadius: 10, padding: '12px 16px', color: 'var(--ink)',
+                      textAlign: 'left',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '10px 12px',
+                      borderColor: selected ? 'var(--accent)' : 'var(--line)',
+                      color: 'var(--ink)',
                     }}
                   >
-                    <span style={{ fontWeight: 600, fontSize: 14.5 }}>{s.full_name}</span>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: info && info.pct === 100 ? 'var(--good)' : 'var(--muted)', textAlign: 'right' }}>
-                      {!info ? 'no activity' : info.pct === null ? `${info.mastered} mastered` : `${info.pct}% mastered (${info.mastered}/${totalItems})`}
+                    <span style={{ fontWeight: 500, fontSize: 13.5 }}>{s.full_name}</span>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: pct === null ? 'var(--muted)' : pct === 100 ? 'var(--gt)' : 'var(--muted)',
+                      }}
+                    >
+                      {pct === null ? 'no activity' : `${pct}% mastered`}
                     </span>
                   </button>
                 );
@@ -168,11 +211,15 @@ export default function DashboardPage() {
             </div>
 
             {selectedStudent && (
-              <StudentDetail student={selectedStudent} rows={detailRows} units={units} />
+              <StudentDetail
+                student={selectedStudent}
+                rows={progressByUser[selectedStudent.id] || []}
+                units={visibleUnits}
+              />
             )}
           </div>
           <style jsx>{`
-            .dashGrid { display: grid; grid-template-columns: 1fr; gap: 20px; }
+            .dashGrid { display: grid; grid-template-columns: 1fr; gap: 14px; align-items: start; }
             @media (min-width: 760px) {
               .dashGrid--split { grid-template-columns: 1fr 1.3fr; }
             }
@@ -183,60 +230,81 @@ export default function DashboardPage() {
   );
 }
 
-const linkBtn = {
-  display: 'inline-block', padding: '9px 14px', borderRadius: 9, fontSize: 13.5, fontWeight: 600,
-  border: '1px solid var(--accent)', background: 'var(--accent)', color: '#fff', textDecoration: 'none',
-};
-
-// Blank items are keyed by the whole sentence; show the answer word instead.
-function itemLabel(unit, row) {
-  if (row.drill_type === 'blank') {
-    const b = (unit?.blanks || []).find((x) => x.sentence === row.item_key);
-    return b ? b.answer : row.item_key;
-  }
-  return row.item_key;
-}
-
 function StudentDetail({ student, rows, units }) {
-  const unitsById = Object.fromEntries(units.map((u) => [u.id, u]));
-  const byUnit = {};
-  (rows || []).forEach((r) => {
-    byUnit[r.unit_id] = byUnit[r.unit_id] || { recall: [], blank: [] };
-    byUnit[r.unit_id][r.drill_type].push(r);
+  const unitMap = new Map(units.map((u) => [u.id, u]));
+  const rowsByUnit = {};
+  rows.forEach((r) => {
+    rowsByUnit[r.unit_id] = rowsByUnit[r.unit_id] || [];
+    rowsByUnit[r.unit_id].push(r);
   });
 
+  const unitsToShow = units.length > 0 ? units : Object.keys(rowsByUnit).map((id) => ({ id, title: id, words: [], blanks: [] }));
+
   return (
-    <div style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 12, padding: 18 }}>
-      <h3 style={{ margin: '0 0 12px', fontSize: 17 }}>{student.full_name}</h3>
-      {rows === null && <p style={{ color: 'var(--muted)', fontSize: 14 }}>Loading…</p>}
-      {rows !== null && Object.keys(byUnit).length === 0 && <p style={{ color: 'var(--muted)', fontSize: 14 }}>No attempts recorded yet.</p>}
-      {Object.entries(byUnit).map(([unitId, drills]) => {
-        const unit = unitsById[unitId];
+    <div className="pv-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <h2 style={{ margin: 0, fontSize: 16, fontWeight: 500 }}>{student.full_name}</h2>
+      {rows.length === 0 && (
+        <p style={{ color: 'var(--muted)', fontSize: 13.5, margin: 0 }}>No attempts recorded yet.</p>
+      )}
+      {unitsToShow.map((unit) => {
+        const unitRows = rowsByUnit[unit.id] || [];
+        if (rows.length > 0 && unitRows.length === 0 && !unitMap.has(unit.id)) return null;
+
+        const words = unit.words || [];
+        const blanks = unit.blanks || [];
+        const recallMap = new Map(unitRows.filter((r) => r.drill_type === 'recall').map((r) => [r.item_key, r]));
+        const blankMap = new Map(unitRows.filter((r) => r.drill_type === 'blank').map((r) => [r.item_key, r]));
+
+        const recallCounts = Array.from({ length: RECALL_MASTERY_STREAK + 1 }, () => 0);
+        const workingOn = [];
+
+        words.forEach((w) => {
+          const row = recallMap.get(w.word);
+          const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(row?.history));
+          recallCounts[streak] += 1;
+          if (row && !row.mastered_at) workingOn.push(w.word);
+        });
+
+        const blankCounts = Array.from({ length: BLANK_MASTERY_STREAK + 1 }, () => 0);
+        blanks.forEach((b) => {
+          const row = blankMap.get(b.sentence);
+          const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(row?.history));
+          blankCounts[streak] += 1;
+          if (row && !row.mastered_at) workingOn.push(b.answer);
+        });
+
         return (
-          <div key={unitId} style={{ marginBottom: 16 }}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>{unit?.title || unitId}</div>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--muted)', marginBottom: 6 }}>{unitId}</div>
-            <DrillSummary label="Recall" unit={unit} items={drills.recall} total={(unit?.words || []).length} />
-            <DrillSummary label="Fill-in-blank" unit={unit} items={drills.blank} total={(unit?.blanks || []).length} />
+          <div key={unit.id} style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+            <div style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>{unit.title}</div>
+            {words.length > 0 && (
+              <StreakStrip
+                counts={recallCounts}
+                maxStreak={RECALL_MASTERY_STREAK}
+                title="Recall · correct in a row"
+                unitLabel="words"
+              />
+            )}
+            {blanks.length > 0 && (
+              <StreakStrip
+                counts={blankCounts}
+                maxStreak={BLANK_MASTERY_STREAK}
+                title="Blank · correct in a row"
+                unitLabel="sentences"
+              />
+            )}
+            {workingOn.length > 0 && (
+              <>
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>Still working on</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                  {workingOn.map((label, idx) => (
+                    <span key={`${label}-${idx}`} className="pv-tag">{label}</span>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
         );
       })}
-    </div>
-  );
-}
-
-function DrillSummary({ label, unit, items, total }) {
-  if (items.length === 0) return null;
-  const mastered = items.filter((i) => i.mastered_at).length;
-  const notMastered = items.filter((i) => !i.mastered_at);
-  return (
-    <div style={{ fontSize: 13, marginBottom: 8 }}>
-      <strong>{label}:</strong> {mastered}/{total || items.length} mastered
-      {notMastered.length > 0 && (
-        <div style={{ color: 'var(--muted)', fontSize: 12.5, marginTop: 3 }}>
-          Still working on: {notMastered.map((i) => itemLabel(unit, i)).join(', ')}
-        </div>
-      )}
     </div>
   );
 }

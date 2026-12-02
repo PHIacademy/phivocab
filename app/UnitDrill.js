@@ -1,12 +1,17 @@
 'use client';
-// Shared unit-drill rendering, used by both the student /drill page and the
-// teacher's read-only unit preview. histFor/recordAttempt are passed in so
-// the caller decides whether attempts are persisted (students) or kept
-// purely in memory and thrown away (teacher preview).
 import { useEffect, useMemo, useState } from 'react';
-import { BLANK_STREAK, RECALL_STREAK, isMastered, shuffle, trailingStreak } from '../lib/mastery';
-
-const EMPTY = [];
+import {
+  BLANK_BATCH_SIZE,
+  BLANK_MASTERY_STREAK,
+  RECALL_COOLDOWN_MS,
+  RECALL_MASTERY_STREAK,
+  isMastered,
+  isRecallCorrect,
+  normalizeAnswer,
+  shuffle,
+  trailingStreak,
+} from '../lib/drillConstants';
+import { StreakStrip } from './StreakStrip';
 
 function speak(text) {
   try {
@@ -19,81 +24,193 @@ function speak(text) {
   } catch (e) {}
 }
 
-export function Dots({ hist, slots = RECALL_STREAK }) {
+export function Dots({ hist, slots = RECALL_MASTERY_STREAK }) {
   const arr = hist || [];
   return (
-    <div style={{ display: 'flex', gap: 6 }} aria-label={`${arr.filter(Boolean).length} of ${slots} correct in a row`}>
+    <span style={{ display: 'inline-flex', gap: 4 }}>
       {Array.from({ length: slots }, (_, i) => i).map((i) => (
         <span
           key={i}
           style={{
-            width: 9, height: 9, borderRadius: '50%',
+            display: 'inline-block',
+            width: 10,
+            height: 10,
+            borderRadius: 2,
             background: arr[i] === true ? 'var(--good)' : arr[i] === false ? 'var(--bad)' : 'var(--line)',
           }}
         />
       ))}
-    </div>
+    </span>
   );
 }
 
-export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt, readOnlyBanner, errorBanner }) {
-  const words = unit.words || EMPTY;
-  const blanks = unit.blanks || EMPTY;
+export function UnitDrill({
+  unit,
+  onBack,
+  histFor,
+  recordAttempt,
+  lastAttemptAt,
+  readOnlyBanner,
+  initialTab = 'cards',
+  saveError = '',
+}) {
+  const words = useMemo(() => unit.words || [], [unit.words]);
+  const blanks = useMemo(() => unit.blanks || [], [unit.blanks]);
   const pieces = useMemo(
     () => (unit.structure_pieces || []).map((text, i) => ({ text, id: i })),
     [unit.structure_pieces]
   );
+
+  const availableTabs = useMemo(() => {
+    const list = [
+      { id: 'cards', label: 'Cards' },
+      { id: 'recall', label: 'Recall' },
+      { id: 'blank', label: 'Blank' },
+    ];
+    if (pieces.length > 0) list.push({ id: 'structure', label: 'Structure' });
+    return list;
+  }, [pieces.length]);
+
+  const [tab, setTab] = useState(
+    availableTabs.some((t) => t.id === initialTab) ? initialTab : 'cards'
+  );
   const [passageOpen, setPassageOpen] = useState(false);
 
-  return (
-    <main style={{ maxWidth: 640, margin: '0 auto', padding: '32px 16px 60px', display: 'flex', flexDirection: 'column', gap: 40 }}>
-      <header>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-          <button onClick={onBack} style={{ background: 'none', border: 'none', color: 'var(--accent)', padding: 0, fontSize: 13, marginBottom: 8 }}>
-            ← All units
-          </button>
-          {unit.passage && (
-            <button
-              onClick={() => setPassageOpen(true)}
-              style={{
-                fontSize: 12.5, fontWeight: 600, borderRadius: 8, border: '1px solid var(--accent)',
-                background: 'var(--accent-soft)', color: 'var(--accent)', padding: '6px 11px', whiteSpace: 'nowrap',
-              }}
-            >
-              📖 Read passage
-            </button>
-          )}
-        </div>
-        {readOnlyBanner && (
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--accent)', background: 'var(--accent-soft)', display: 'inline-block', padding: '4px 10px', borderRadius: 999, marginBottom: 10 }}>
-            {readOnlyBanner}
-          </div>
-        )}
-        {errorBanner && (
-          <div role="alert" style={{ fontSize: 13, fontWeight: 600, color: 'var(--bad)', border: '1px solid var(--bad)', padding: '8px 12px', borderRadius: 10, marginBottom: 10 }}>
-            ⚠ {errorBanner}
-          </div>
-        )}
-        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, letterSpacing: '.1em', textTransform: 'uppercase', color: 'var(--accent)' }}>
-          {unit.eyebrow}
-        </div>
-        <h1 style={{ fontSize: 26, margin: '4px 0' }}>{unit.title}</h1>
-        <p style={{ color: 'var(--muted)', fontSize: 14 }}>{unit.summary}</p>
-      </header>
+  const totalItems = words.length + blanks.length;
+  const masteredWordsCount = words.filter((w) => isMastered(histFor('recall', w.word), RECALL_MASTERY_STREAK)).length;
+  const masteredBlanksCount = blanks.filter((b) => isMastered(histFor('blank', b.sentence), BLANK_MASTERY_STREAK)).length;
+  const progressPct = totalItems > 0 ? Math.round(((masteredWordsCount + masteredBlanksCount) / totalItems) * 100) : 0;
 
-      {passageOpen && (
-        <PassageModal title={unit.title} eyebrow={unit.eyebrow} passage={unit.passage} onClose={() => setPassageOpen(false)} />
+  return (
+    <main
+      style={{
+        maxWidth: 560,
+        margin: '0 auto',
+        padding: '18px 16px 64px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 14,
+        minHeight: '100vh',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back to units"
+          style={{
+            background: 'none',
+            border: 'none',
+            padding: 4,
+            color: 'var(--muted)',
+            display: 'inline-flex',
+            alignItems: 'center',
+            fontSize: 18,
+          }}
+        >
+          <i className="ti ti-x" aria-hidden="true" />
+        </button>
+        <div style={{ flex: 1, height: 4, background: 'var(--line)' }}>
+          <div style={{ width: `${progressPct}%`, height: 4, background: 'var(--accent)', transition: 'width 0.25s ease' }} />
+        </div>
+        {unit.passage && (
+          <button
+            type="button"
+            onClick={() => setPassageOpen(true)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 12,
+              fontWeight: 500,
+              color: 'var(--accent)',
+              border: '1px solid var(--accent)',
+              background: 'var(--surface)',
+              borderRadius: 4,
+              padding: '4px 9px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <i className="ti ti-book-2" style={{ fontSize: 14 }} aria-hidden="true" />
+            Passage
+          </button>
+        )}
+      </div>
+
+      {readOnlyBanner && (
+        <div
+          style={{
+            fontSize: 12,
+            fontWeight: 500,
+            color: 'var(--accent)',
+            background: 'var(--soft)',
+            padding: '7px 10px',
+            borderRadius: 4,
+          }}
+        >
+          {readOnlyBanner}
+        </div>
       )}
 
-      <FlashcardDeck words={words} />
-      <RecallDeck words={words} histFor={histFor} recordAttempt={recordAttempt} lastAttemptAt={lastAttemptAt} />
-      <BlankDrill blanks={blanks} histFor={histFor} recordAttempt={recordAttempt} />
-      {pieces.length > 0 && (
+      {saveError && (
+        <div className="pv-banner" role="alert">
+          {saveError}
+        </div>
+      )}
+
+      <div>
+        <div style={{ fontSize: 16, fontWeight: 600 }}>{unit.title}</div>
+        {unit.eyebrow && (
+          <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{unit.eyebrow}</div>
+        )}
+      </div>
+
+      <div className="pv-seg" role="tablist" aria-label="Drill mode">
+        {availableTabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            className={tab === t.id ? 'on' : ''}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {passageOpen && (
+        <PassageModal
+          title={unit.title}
+          eyebrow={unit.eyebrow}
+          passage={unit.passage}
+          onClose={() => setPassageOpen(false)}
+        />
+      )}
+
+      {tab === 'cards' && <FlashcardDeck words={words} />}
+      {tab === 'recall' && (
+        <RecallDeck
+          words={words}
+          histFor={histFor}
+          recordAttempt={recordAttempt}
+          lastAttemptAt={lastAttemptAt}
+        />
+      )}
+      {tab === 'blank' && (
+        <BlankDrill
+          blanks={blanks}
+          histFor={histFor}
+          recordAttempt={recordAttempt}
+        />
+      )}
+      {tab === 'structure' && pieces.length > 0 && (
         <StructureDrill
           pieces={pieces}
           zhGloss={unit.zh_gloss}
           structNote={unit.struct_note}
-          skeleton={unit.structure_skeleton || EMPTY}
+          skeleton={unit.structure_skeleton || []}
         />
       )}
     </main>
@@ -102,7 +219,9 @@ export function UnitDrill({ unit, onBack, histFor, recordAttempt, lastAttemptAt,
 
 function PassageModal({ title, eyebrow, passage, onClose }) {
   useEffect(() => {
-    function onKey(e) { if (e.key === 'Escape') onClose(); }
+    function onKey(e) {
+      if (e.key === 'Escape') onClose();
+    }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
@@ -111,137 +230,206 @@ function PassageModal({ title, eyebrow, passage, onClose }) {
     <div
       onClick={onClose}
       style={{
-        position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', zIndex: 50,
-        display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0,0,0,0.5)',
+        zIndex: 50,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
       }}
     >
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         style={{
-          background: 'var(--surface)', borderRadius: 16, border: '1px solid var(--line)',
-          width: '100%', maxWidth: 640, maxHeight: '85vh', display: 'flex', flexDirection: 'column',
+          background: 'var(--surface)',
+          borderRadius: 8,
+          border: '1px solid var(--line)',
+          width: '100%',
+          maxWidth: 640,
+          maxHeight: '85vh',
+          display: 'flex',
+          flexDirection: 'column',
           boxShadow: '0 20px 60px rgba(0,0,0,0.25)',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, padding: '18px 20px 14px', borderBottom: '1px solid var(--line)' }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'flex-start',
+            gap: 10,
+            padding: '16px 18px 12px',
+            borderBottom: '1px solid var(--line)',
+          }}
+        >
           <div>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, letterSpacing: '.1em', textTransform: 'uppercase', color: 'var(--accent)' }}>
-              {eyebrow}
-            </div>
-            <h2 style={{ fontSize: 19, margin: '3px 0 0' }}>{title}</h2>
+            {eyebrow && (
+              <div style={{ fontSize: 11.5, color: 'var(--accent)', fontWeight: 500 }}>{eyebrow}</div>
+            )}
+            <h2 style={{ fontSize: 18, fontWeight: 600, margin: '2px 0 0' }}>{title}</h2>
           </div>
           <button
+            type="button"
             onClick={onClose}
             aria-label="Close"
-            style={{ width: 30, height: 30, flexShrink: 0, borderRadius: '50%', border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)', fontSize: 15, lineHeight: 1 }}
+            className="pv-btn pv-btn-sm"
+            style={{ width: 30, height: 30, padding: 0 }}
           >
-            ×
+            <i className="ti ti-x" aria-hidden="true" />
           </button>
         </div>
-        <div style={{ padding: '18px 20px 22px', overflowY: 'auto' }}>
-          <p style={{ margin: 0, fontSize: 15.5, lineHeight: 1.85, whiteSpace: 'pre-wrap' }}>{passage}</p>
+        <div style={{ padding: '16px 18px 20px', overflowY: 'auto' }}>
+          <p style={{ margin: 0, fontSize: 15, lineHeight: 1.8, whiteSpace: 'pre-wrap' }}>{passage}</p>
         </div>
       </div>
     </div>
   );
 }
 
-function Section({ title, subtitle, right, children }) {
-  return (
-    <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-          <h2 style={{ fontSize: 19, margin: 0 }}>{title}</h2>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--muted)' }}>{right}</span>
-        </div>
-        {subtitle && (
-          <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>{subtitle}</div>
-        )}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-const cardStyle = {
-  background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 14,
-  padding: '28px 24px', minHeight: 220, display: 'flex', flexDirection: 'column',
-  justifyContent: 'center', gap: 14,
-};
-const btnStyle = { fontSize: 13.5, fontWeight: 600, borderRadius: 9, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink)', padding: '9px 14px' };
-const primaryBtn = { ...btnStyle, background: 'var(--accent)', borderColor: 'var(--accent)', color: '#fff' };
-// 16px so iOS Safari doesn't zoom the page when an input is focused.
-const answerInput = { flex: 1, minWidth: 0, fontSize: 16, padding: '8px 10px', borderRadius: 7, border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--ink)' };
-
-function FlashcardDeck({ words }) {
-  const [idx, setIdx] = useState(0);
-  const [flipped, setFlipped] = useState(false);
-  if (words.length === 0) return null;
-  const safeIdx = Math.min(idx, words.length - 1);
-  const w = words[safeIdx];
-  const flip = () => setFlipped((f) => !f);
-
-  return (
-    <Section title="Flashcards" right={`${safeIdx + 1} / ${words.length}`}>
-      <div
-        style={{ ...cardStyle, cursor: 'pointer' }}
-        onClick={flip}
-        role="button"
-        tabIndex={0}
-        aria-label={flipped ? 'Flashcard, showing meaning. Press to flip back.' : 'Flashcard, showing word. Press to reveal the meaning.'}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
-        }}
-      >
-        {!flipped ? (
-          <>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', textTransform: 'uppercase' }}>{w.pos}</div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div style={{ fontFamily: 'var(--font-display)', fontSize: 32, fontWeight: 600 }}>{w.word}</div>
-              <SayBtn word={w.word} />
-            </div>
-            <div style={{ color: 'var(--muted)', fontSize: 13 }}>Tap to reveal the meaning</div>
-          </>
-        ) : (
-          <>
-            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', textTransform: 'uppercase' }}>{w.pos}</div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div style={{ fontFamily: 'var(--font-display)', fontSize: 28, fontWeight: 600 }}>{w.word}</div>
-              <SayBtn word={w.word} />
-            </div>
-            <div style={{ fontSize: 15 }}>{w.def}</div>
-            <div style={{ fontSize: 15, color: 'var(--muted)' }}>{w.zh}</div>
-            <div style={{ fontSize: 13.5, color: 'var(--muted)', borderLeft: '2px solid var(--accent-soft)', paddingLeft: 12 }}>"{w.ex}"</div>
-          </>
-        )}
-      </div>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <button style={btnStyle} disabled={safeIdx === 0} onClick={() => { setIdx(safeIdx - 1); setFlipped(false); }}>← Prev</button>
-        <button style={primaryBtn} onClick={flip}>Flip</button>
-        <button style={btnStyle} disabled={safeIdx === words.length - 1} onClick={() => { setIdx(safeIdx + 1); setFlipped(false); }}>Next →</button>
-      </div>
-    </Section>
-  );
-}
-
 function SayBtn({ word }) {
   return (
     <button
-      onClick={(e) => { e.stopPropagation(); speak(word); }}
-      onKeyDown={(e) => e.stopPropagation()}
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        speak(word);
+      }}
       aria-label={`Pronounce ${word}`}
-      style={{ width: 34, height: 34, borderRadius: '50%', border: '1px solid var(--line)', background: 'var(--surface)' }}
+      style={{
+        width: 34,
+        height: 34,
+        borderRadius: '50%',
+        border: '1px solid var(--line)',
+        background: 'var(--surface)',
+        color: 'var(--ink)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}
     >
-      🔊
+      <i className="ti ti-volume" style={{ fontSize: 18 }} aria-hidden="true" />
     </button>
   );
 }
 
-const RECALL_COOLDOWN_MS = 20000;
+function FlashcardDeck({ words }) {
+  const [idx, setIdx] = useState(0);
+  const [flipped, setFlipped] = useState(false);
+
+  useEffect(() => {
+    if (words.length > 0 && idx >= words.length) {
+      setIdx(words.length - 1);
+      setFlipped(false);
+    }
+  }, [words.length, idx]);
+
+  if (words.length === 0) {
+    return <div className="pv-card muted">No vocabulary words in this unit yet.</div>;
+  }
+
+  const safeIdx = Math.min(idx, words.length - 1);
+  const w = words[safeIdx];
+
+  return (
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' }}>
+        <span>Flashcards</span>
+        <span>{safeIdx + 1} / {words.length}</span>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setFlipped((f) => !f)}
+        className="pv-card"
+        style={{
+          minHeight: 250,
+          width: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: flipped ? 'flex-start' : 'center',
+          justifyContent: 'center',
+          gap: 12,
+          textAlign: flipped ? 'left' : 'center',
+          padding: 22,
+          color: 'var(--ink)',
+        }}
+      >
+        <div style={{ fontSize: 11, letterSpacing: '0.08em', color: 'var(--accent)', fontWeight: 500, textTransform: 'uppercase' }}>
+          {w.pos}
+        </div>
+        {!flipped ? (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span style={{ fontSize: 32, fontWeight: 500 }}>{w.word}</span>
+              <SayBtn word={w.word} />
+            </div>
+            <div style={{ color: 'var(--muted)', fontSize: 12.5 }}>Tap to reveal the meaning</div>
+          </>
+        ) : (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span style={{ fontSize: 26, fontWeight: 500 }}>{w.word}</span>
+              <SayBtn word={w.word} />
+            </div>
+            <div style={{ fontSize: 15 }}>{w.def}</div>
+            <div style={{ fontSize: 15, color: 'var(--muted)' }}>{w.zh}</div>
+            {w.ex && (
+              <div
+                style={{
+                  fontSize: 13,
+                  color: 'var(--muted)',
+                  borderLeft: '2px solid var(--soft)',
+                  paddingLeft: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                "{w.ex}"
+              </div>
+            )}
+          </>
+        )}
+      </button>
+
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button
+          type="button"
+          className="pv-btn"
+          style={{ flex: 1 }}
+          disabled={safeIdx === 0}
+          onClick={() => {
+            setIdx(safeIdx - 1);
+            setFlipped(false);
+          }}
+        >
+          ← Prev
+        </button>
+        <button
+          type="button"
+          className="pv-btn pv-btn-primary"
+          style={{ flex: 1 }}
+          onClick={() => setFlipped((f) => !f)}
+        >
+          Flip
+        </button>
+        <button
+          type="button"
+          className="pv-btn"
+          style={{ flex: 1 }}
+          disabled={safeIdx === words.length - 1}
+          onClick={() => {
+            setIdx(safeIdx + 1);
+            setFlipped(false);
+          }}
+        >
+          Next →
+        </button>
+      </div>
+    </section>
+  );
+}
 
 function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   const [activeWords, setActiveWords] = useState([]);
@@ -250,18 +438,14 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   const [input, setInput] = useState('');
   const [feedback, setFeedback] = useState({ text: '', ok: null });
   const [hist, setHist] = useState([]);
-  const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [, setTick] = useState(0);
 
-  function rebuild(excludeWord) {
-    const active = words.filter((x) => x.word !== excludeWord && !isMastered(histFor('recall', x.word), RECALL_STREAK));
+  useEffect(() => {
+    const active = words.filter((w) => !isMastered(histFor('recall', w.word), RECALL_MASTERY_STREAK));
     setActiveWords(active);
     setOrder(shuffle(active.map((_, i) => i)));
     setIdx(0);
-  }
-
-  useEffect(() => {
-    rebuild(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [words]);
 
@@ -274,110 +458,184 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, order, activeWords]);
 
-  // Cooldown comes from the persisted last-attempt time (server-backed in the
-  // student view), so reloading the page can't clear it. We only re-render
-  // while a cooldown is actually running.
-  const w = activeWords[order[idx]];
-  const lastAttempt = w && lastAttemptAt ? lastAttemptAt('recall', w.word) : 0;
-  const cooldownRemaining = w ? Math.max(0, RECALL_COOLDOWN_MS - (Date.now() - (lastAttempt || 0))) : 0;
+  const currentWord = activeWords[order[idx]];
+  const lastAttempt = currentWord && lastAttemptAt ? lastAttemptAt('recall', currentWord.word) : 0;
+  const cooldownRemaining = currentWord
+    ? Math.max(0, RECALL_COOLDOWN_MS - (Date.now() - (lastAttempt || 0)))
+    : 0;
   const onCooldown = cooldownRemaining > 0;
 
+  // Only tick while a cooldown is active (fixes continuous background polling).
   useEffect(() => {
-    if (cooldownRemaining <= 0) return;
-    const t = setTimeout(() => setTick((x) => x + 1), Math.min(cooldownRemaining, 1000) + 20);
-    return () => clearTimeout(t);
+    if (!onCooldown) return;
+    const id = setInterval(() => setTick((t) => t + 1), 500);
+    return () => clearInterval(id);
+  }, [onCooldown]);
+
+  const counts = Array.from({ length: RECALL_MASTERY_STREAK + 1 }, () => 0);
+  words.forEach((w) => {
+    const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(histFor('recall', w.word)));
+    counts[streak] += 1;
   });
 
-  const masteredWordList = words.filter((x) => isMastered(histFor('recall', x.word), RECALL_STREAK));
-  const masteredCount = masteredWordList.length;
-  const recallSubtitle = (
-    <>
-      {words.length} words ({masteredCount} mastered)
-      {masteredCount > 0 && (
-        <div style={{ marginTop: 2 }}>Mastered: {masteredWordList.map((x) => x.word).join(', ')}</div>
-      )}
-    </>
-  );
+  if (words.length === 0) {
+    return <div className="pv-card muted">No vocabulary words in this unit yet.</div>;
+  }
 
-  if (words.length > 0 && activeWords.length === 0) {
+  if (activeWords.length === 0) {
     return (
-      <Section title="Chinese → English" subtitle={recallSubtitle} right="">
-        <div style={{ ...cardStyle, background: 'var(--good-soft)', border: '1px solid var(--good)', textAlign: 'center', color: 'var(--good)', fontWeight: 600 }}>
-          🎉 All words mastered — {RECALL_STREAK} correct in a row, every time.
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <StreakStrip counts={counts} maxStreak={RECALL_MASTERY_STREAK} title="Correct in a row" unitLabel="words" />
+        <div
+          className="pv-card"
+          style={{
+            background: 'var(--gs)',
+            borderColor: 'var(--good)',
+            textAlign: 'center',
+            color: 'var(--gt)',
+            fontWeight: 500,
+            padding: 20,
+          }}
+        >
+          All {words.length} words mastered — 5 correct in a row, every time.
         </div>
-      </Section>
+      </section>
     );
   }
-  if (activeWords.length === 0 || !w) return null;
+
+  const w = currentWord;
 
   async function check() {
-    if (onCooldown || busy) return;
-    const val = input.trim().toLowerCase();
-    if (val.length === 0) return; // an empty box isn't an attempt
-    const answers = [w.word, ...(w.alt || [])].map((a) => String(a).toLowerCase());
-    const ok = answers.includes(val);
-    setBusy(true);
+    if (onCooldown || checking || !w) return;
+    // Empty box is not recorded (v0.2 spec).
+    if (!normalizeAnswer(input)) return;
+
+    setChecking(true);
+    const ok = isRecallCorrect(input, w);
     const newHist = await recordAttempt('recall', w.word, ok);
-    setBusy(false);
+    setChecking(false);
+
+    if (!newHist) return;
     setHist(newHist);
-    if (isMastered(newHist, RECALL_STREAK)) {
+
+    if (isMastered(newHist, RECALL_MASTERY_STREAK)) {
       setFeedback({ text: '✓ mastered — moving on…', ok: true });
-      // Exclude this word explicitly: histFor() here is the closure from
-      // before the new attempt was saved and would still call it unmastered.
-      setTimeout(() => rebuild(w.word), 800);
+      const masteredKey = w.word;
+      setTimeout(() => {
+        // Explicitly filter out the just-mastered word instead of reading stale closure histFor.
+        setActiveWords((prev) => {
+          const remaining = prev.filter((item) => item.word !== masteredKey);
+          setOrder(shuffle(remaining.map((_, i) => i)));
+          setIdx(0);
+          return remaining;
+        });
+      }, 700);
     } else {
       setFeedback({ text: ok ? '✓ correct' : '✗ not quite', ok });
     }
   }
 
   return (
-    <Section title="Chinese → English" subtitle={recallSubtitle} right={`${idx + 1} / ${activeWords.length}`}>
-      <div style={cardStyle}>
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ fontFamily: 'var(--font-display)', fontSize: 26, fontWeight: 600 }}>{w.zh}</div>
-          {w.pos && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', textTransform: 'uppercase' }}>{w.pos}</span>}
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <StreakStrip counts={counts} maxStreak={RECALL_MASTERY_STREAK} title="Correct in a row" unitLabel="words" />
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' }}>
+        <span>Chinese → English</span>
+        <span>{idx + 1} / {activeWords.length}</span>
+      </div>
+
+      <div
+        className="pv-card"
+        style={{
+          minHeight: 220,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 14,
+          padding: 20,
+          textAlign: 'center',
+        }}
+      >
+        <div style={{ fontSize: 11, letterSpacing: '0.08em', color: 'var(--accent)', fontWeight: 500, textTransform: 'uppercase' }}>
+          {w.pos}
         </div>
-        <Dots hist={hist} slots={RECALL_STREAK} />
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ fontSize: 30, fontWeight: 500 }}>{w.zh}</div>
+        <Dots hist={hist} slots={RECALL_MASTERY_STREAK} />
+        <div style={{ width: '100%' }}>
+          <label htmlFor="recall-input" className="pv-lbl" style={{ position: 'absolute', left: -9999 }}>
+            Type the English word
+          </label>
           <input
+            id="recall-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); check(); } }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                check();
+              }
+            }}
             placeholder="type the English word"
-            aria-label="English word"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            style={{ ...answerInput, fontSize: 16, padding: '10px 12px', borderRadius: 8 }}
+            className={`pv-inp${feedback.ok === false ? ' pv-inp-err' : feedback.ok === true ? ' pv-inp-ok' : ''}`}
+            style={{ width: '100%' }}
           />
-          <button style={primaryBtn} onClick={check} disabled={onCooldown || busy}>
-            Check
-          </button>
         </div>
-        <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: onCooldown ? 'var(--muted)' : feedback.ok ? 'var(--good)' : feedback.ok === false ? 'var(--bad)' : 'transparent' }}>
-          {onCooldown ? 'Try another word for now, then come back to this one.' : feedback.text || ' '}
+        <div
+          aria-live="polite"
+          style={{
+            fontSize: 12.5,
+            minHeight: 18,
+            color: onCooldown
+              ? 'var(--muted)'
+              : feedback.ok === true
+                ? 'var(--gt)'
+                : feedback.ok === false
+                  ? 'var(--bad)'
+                  : 'transparent',
+          }}
+        >
+          {feedback.text && !onCooldown
+            ? feedback.text
+            : onCooldown
+              ? 'Try another word for now, then come back to this one.'
+              : ' '}
         </div>
       </div>
+
+      <button
+        type="button"
+        className="pv-btn pv-btn-primary"
+        onClick={check}
+        disabled={onCooldown || checking}
+      >
+        {checking ? 'Checking…' : 'Check'}
+      </button>
+
       <div style={{ display: 'flex', gap: 8 }}>
-        <button style={btnStyle} disabled={idx === 0} onClick={() => setIdx(idx - 1)}>← Prev</button>
-        <button style={btnStyle} disabled={idx === activeWords.length - 1} onClick={() => setIdx(idx + 1)}>Next →</button>
+        <button type="button" className="pv-btn pv-btn-sm" style={{ flex: 1 }} disabled={idx === 0} onClick={() => setIdx(idx - 1)}>
+          ← Prev
+        </button>
+        <button
+          type="button"
+          className="pv-btn pv-btn-sm"
+          style={{ flex: 1 }}
+          disabled={idx === activeWords.length - 1}
+          onClick={() => setIdx(idx + 1)}
+        >
+          Next →
+        </button>
       </div>
-    </Section>
+    </section>
   );
 }
 
-const BLANK_BATCH_SIZE = 10;
-
 function BlankDrill({ blanks, histFor, recordAttempt }) {
-  // `queue` holds the still-to-come items for this round (shuffled once,
-  // drawn without replacement); `batch` is the up-to-10 currently on screen.
-  // "Check all" scores the batch and SHOWS the answers; the student then
-  // presses "Next" to move on, so feedback never disappears on a timer.
   const [queue, setQueue] = useState([]);
   const [batch, setBatch] = useState([]);
   const [values, setValues] = useState({});
   const [results, setResults] = useState({});
-  const [checked, setChecked] = useState(false);
+  const [checkedBatch, setCheckedBatch] = useState(false);
   const [checking, setChecking] = useState(false);
   const [roundDone, setRoundDone] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -385,13 +643,13 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
   function startRound() {
     const active = blanks
       .map((_, i) => i)
-      .filter((i) => !isMastered(histFor('blank', blanks[i].sentence), BLANK_STREAK));
+      .filter((i) => !isMastered(histFor('blank', blanks[i].sentence), BLANK_MASTERY_STREAK));
     const shuffled = shuffle(active);
     setBatch(shuffled.slice(0, BLANK_BATCH_SIZE));
     setQueue(shuffled.slice(BLANK_BATCH_SIZE));
     setValues({});
     setResults({});
-    setChecked(false);
+    setCheckedBatch(false);
     setRoundDone(false);
   }
 
@@ -400,143 +658,187 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [blanks]);
 
-  async function checkAll() {
-    if (checking || checked) return; // blocks double-clicks (would record every attempt twice)
-    setChecking(true);
-    const out = {};
-    for (const i of batch) {
-      const b = blanks[i];
-      const val = (values[i] || '').trim().toLowerCase();
-      if (val.length === 0) {
-        out[i] = { skipped: true };
-        continue;
-      }
-      const ok = val === b.answer.toLowerCase();
-      const hist = await recordAttempt('blank', b.sentence, ok);
-      out[i] = { ok, hist };
-    }
-    setResults(out);
-    setChecked(true);
-    setChecking(false);
+  const counts = Array.from({ length: BLANK_MASTERY_STREAK + 1 }, () => 0);
+  blanks.forEach((b) => {
+    const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(histFor('blank', b.sentence)));
+    counts[streak] += 1;
+  });
+
+  if (blanks.length === 0) {
+    return <div className="pv-card muted">No fill-in-the-blank sentences in this unit yet.</div>;
   }
 
-  function nextBatch() {
-    const upcoming = queue.slice(0, BLANK_BATCH_SIZE);
-    setValues({});
-    setResults({});
-    setChecked(false);
-    if (upcoming.length === 0) {
-      setBatch([]);
-      setRoundDone(true);
-    } else {
-      setBatch(upcoming);
-      setQueue(queue.slice(BLANK_BATCH_SIZE));
-    }
-  }
+  const allMastered = counts[BLANK_MASTERY_STREAK] === blanks.length;
 
-  const masteredBlankList = blanks.filter((b) => isMastered(histFor('blank', b.sentence), BLANK_STREAK));
-  const masteredCount = masteredBlankList.length;
-  const blankSubtitle = (
-    <>
-      {blanks.length} blanks ({masteredCount} mastered)
-      {masteredCount > 0 && (
-        <div style={{ marginTop: 2 }}>Mastered: {masteredBlankList.map((b) => b.answer).join(', ')}</div>
-      )}
-    </>
-  );
-
-  const allMastered = blanks.length > 0 && masteredCount === blanks.length;
-  const showingResults = checked && !checking;
-
-  if (allMastered && !checked) {
+  if (allMastered) {
     return (
-      <Section title="Fill in the blank" subtitle={blankSubtitle} right="">
-        <div style={{ background: 'var(--good-soft)', border: '1px solid var(--good)', borderRadius: 12, padding: 20, textAlign: 'center', color: 'var(--good)', fontWeight: 600 }}>
-          🎉 All sentences mastered.
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <StreakStrip counts={counts} maxStreak={BLANK_MASTERY_STREAK} title="Correct in a row" unitLabel="sentences" />
+        <div
+          className="pv-card"
+          style={{
+            background: 'var(--gs)',
+            borderColor: 'var(--good)',
+            textAlign: 'center',
+            color: 'var(--gt)',
+            fontWeight: 500,
+            padding: 20,
+          }}
+        >
+          All {blanks.length} sentences mastered.
         </div>
         {!reviewOpen ? (
-          <button style={primaryBtn} onClick={() => setReviewOpen(true)}>Review</button>
+          <button type="button" className="pv-btn pv-btn-primary" onClick={() => setReviewOpen(true)}>
+            Review
+          </button>
         ) : (
           <ReviewBlanks blanks={blanks} onClose={() => setReviewOpen(false)} />
         )}
-      </Section>
+      </section>
     );
   }
-  if (blanks.length === 0) return null;
 
   if (roundDone) {
     return (
-      <Section title="Fill in the blank" subtitle={blankSubtitle} right="">
-        <div style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 12, padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
-          You've gone through all the remaining sentences for this round.
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <StreakStrip counts={counts} maxStreak={BLANK_MASTERY_STREAK} title="Correct in a row" unitLabel="sentences" />
+        <div className="pv-card" style={{ padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
+          You've gone through all remaining sentences for this round.
         </div>
-        <button style={primaryBtn} onClick={startRound}>Start another round</button>
-      </Section>
+        <button type="button" className="pv-btn pv-btn-primary" onClick={startRound}>
+          Start another round
+        </button>
+      </section>
     );
   }
 
-  const tally = Object.values(results).reduce(
-    (t, r) => ({ ok: t.ok + (r.ok ? 1 : 0), wrong: t.wrong + (r.skipped || r.ok ? 0 : 1), skipped: t.skipped + (r.skipped ? 1 : 0) }),
-    { ok: 0, wrong: 0, skipped: 0 }
-  );
+  async function checkAll() {
+    if (checking || checkedBatch) return;
+    setChecking(true);
+    const nextResults = {};
+
+    for (const i of batch) {
+      const b = blanks[i];
+      const val = normalizeAnswer(values[i]);
+      if (!val) {
+        nextResults[i] = { skipped: true };
+        continue;
+      }
+      const ok = val === normalizeAnswer(b.answer);
+      const hist = await recordAttempt('blank', b.sentence, ok);
+      if (!hist) {
+        setChecking(false);
+        return;
+      }
+      nextResults[i] = { ok, hist, skipped: false };
+    }
+
+    setResults(nextResults);
+    setCheckedBatch(true);
+    setChecking(false);
+  }
+
+  function advanceNextBatch() {
+    if (queue.length === 0) {
+      setRoundDone(true);
+      setCheckedBatch(false);
+      return;
+    }
+    const nextBatch = queue.slice(0, BLANK_BATCH_SIZE);
+    const rest = queue.slice(BLANK_BATCH_SIZE);
+    setBatch(nextBatch);
+    setQueue(rest);
+    setValues({});
+    setResults({});
+    setCheckedBatch(false);
+  }
+
+  const nextCount = Math.min(BLANK_BATCH_SIZE, queue.length);
 
   return (
-    <Section title="Fill in the blank" subtitle={blankSubtitle} right={`${queue.length} left this round`}>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <StreakStrip counts={counts} maxStreak={BLANK_MASTERY_STREAK} title="Correct in a row" unitLabel="sentences" />
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' }}>
+        <span>
+          {checkedBatch ? `Results · ${batch.length} this batch` : `Fill in the blank · ${batch.length} this batch`}
+        </span>
+        <span>{queue.length} left</span>
+      </div>
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {batch.map((i) => {
           const b = blanks[i];
           const r = results[i];
           const streak = trailingStreak(histFor('blank', b.sentence));
           const hintChars = streak === 0 ? 3 : streak === 1 ? 1 : 0;
-          const border = r && !r.skipped ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)';
+          const borderColor = r && !r.skipped ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)';
+          const displaySentence =
+            r && r.ok
+              ? b.sentence.replace('______', b.answer)
+              : b.sentence.replace('______', '＿＿＿＿＿＿');
+
           return (
             <div
               key={i}
+              className="pv-card"
               style={{
-                background: 'var(--surface)', border: '1px solid ' + border,
-                borderRadius: 12, padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 10,
+                borderColor,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
               }}
             >
-              <p style={{ margin: 0, fontSize: 15, lineHeight: 1.6 }}>{b.sentence.replace('______', '＿＿＿＿＿＿')}</p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  value={values[i] || ''}
-                  disabled={checked}
-                  aria-label="Your answer"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
-                  placeholder={hintChars > 0 ? b.answer.slice(0, hintChars) + '…' : '…'}
-                  style={answerInput}
-                />
-              </div>
-              <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.skipped ? 'var(--muted)' : r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
-                {r ? (r.skipped ? '— skipped (it will come back next round)' : r.ok ? '✓ correct' : '✗ answer: ' + b.answer) : ' '}
-              </div>
-              <Dots hist={r && r.hist ? r.hist : histFor('blank', b.sentence)} slots={BLANK_STREAK} />
+              <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55 }}>{displaySentence}</p>
+              <input
+                aria-label={`Blank answer for sentence ${i + 1}`}
+                value={values[i] || ''}
+                disabled={checkedBatch}
+                onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
+                placeholder={hintChars > 0 ? `${b.answer.slice(0, hintChars)}…` : '…'}
+                className={`pv-inp-n${r && !r.skipped ? (r.ok ? ' pv-inp-ok' : ' pv-inp-err') : ''}`}
+                style={{ width: '100%' }}
+              />
+              {r && (
+                <div
+                  aria-live="polite"
+                  style={{
+                    fontSize: 12,
+                    color: r.skipped ? 'var(--muted)' : r.ok ? 'var(--gt)' : 'var(--bad)',
+                  }}
+                >
+                  {r.skipped
+                    ? 'Skipped. It comes back next round.'
+                    : r.ok
+                      ? '✓ correct'
+                      : `✗ answer: ${b.answer}`}
+                </div>
+              )}
+              <Dots hist={r && !r.skipped ? r.hist : histFor('blank', b.sentence)} slots={BLANK_MASTERY_STREAK} />
             </div>
           );
         })}
       </div>
-      {showingResults && (
-        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: 'var(--muted)' }}>
-          {tally.ok} correct · {tally.wrong} wrong{tally.skipped > 0 ? ` · ${tally.skipped} skipped` : ''}
-        </div>
+
+      {!checkedBatch ? (
+        <button
+          type="button"
+          className="pv-btn pv-btn-primary"
+          onClick={checkAll}
+          disabled={checking}
+        >
+          {checking ? 'Checking…' : `Check all (${batch.length})`}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="pv-btn pv-btn-primary"
+          onClick={advanceNextBatch}
+        >
+          {nextCount > 0 ? `Next ${nextCount} →` : 'Finish round →'}
+        </button>
       )}
-      <div style={{ display: 'flex', gap: 8 }}>
-        {!checked ? (
-          <>
-            <button style={primaryBtn} onClick={checkAll} disabled={checking}>{checking ? 'Checking…' : 'Check all'}</button>
-            <button style={btnStyle} disabled={checking} onClick={() => setValues({})}>Reset</button>
-          </>
-        ) : (
-          <button style={primaryBtn} onClick={nextBatch} disabled={checking}>
-            {queue.length > 0 ? `Next ${Math.min(BLANK_BATCH_SIZE, queue.length)} →` : 'Finish round'}
-          </button>
-        )}
-      </div>
-    </Section>
+    </section>
   );
 }
 
@@ -547,15 +849,15 @@ function ReviewBlanks({ blanks, onClose }) {
   function checkAll() {
     const next = {};
     blanks.forEach((b, i) => {
-      const val = (values[i] || '').trim().toLowerCase();
-      if (val.length === 0) return;
-      next[i] = { ok: val === b.answer.toLowerCase() };
+      const val = normalizeAnswer(values[i]);
+      if (!val) return;
+      next[i] = { ok: val === normalizeAnswer(b.answer) };
     });
     setResults(next);
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
         Just for practice — these answers aren't tracked.
       </div>
@@ -564,34 +866,40 @@ function ReviewBlanks({ blanks, onClose }) {
         return (
           <div
             key={i}
+            className="pv-card"
             style={{
-              background: 'var(--surface)', border: '1px solid ' + (r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)'),
-              borderRadius: 12, padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 10,
+              borderColor: r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
             }}
           >
-            <p style={{ margin: 0, fontSize: 15, lineHeight: 1.6 }}>{b.sentence.replace('______', '＿＿＿＿＿＿')}</p>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                value={values[i] || ''}
-                aria-label="Your answer"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
-                placeholder={b.answer.slice(0, 3) + '…'}
-                style={answerInput}
-              />
-            </div>
-            <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: r ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'transparent' }}>
-              {r ? (r.ok ? '✓ correct' : '✗ answer: ' + b.answer) : ' '}
-            </div>
+            <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55 }}>{b.sentence.replace('______', '＿＿＿＿＿＿')}</p>
+            <input
+              value={values[i] || ''}
+              onChange={(e) => setValues((v) => ({ ...v, [i]: e.target.value }))}
+              placeholder={`${b.answer.slice(0, 3)}…`}
+              className={`pv-inp-n${r ? (r.ok ? ' pv-inp-ok' : ' pv-inp-err') : ''}`}
+              style={{ width: '100%' }}
+            />
+            {r && (
+              <div style={{ fontSize: 12, color: r.ok ? 'var(--gt)' : 'var(--bad)' }}>
+                {r.ok ? '✓ correct' : `✗ answer: ${b.answer}`}
+              </div>
+            )}
           </div>
         );
       })}
       <div style={{ display: 'flex', gap: 8 }}>
-        <button style={primaryBtn} onClick={checkAll}>Check all</button>
-        <button style={btnStyle} onClick={() => { setValues({}); setResults({}); }}>Reset</button>
-        <button style={btnStyle} onClick={onClose}>Close review</button>
+        <button type="button" className="pv-btn pv-btn-primary" style={{ flex: 1 }} onClick={checkAll}>
+          Check all
+        </button>
+        <button type="button" className="pv-btn" onClick={() => { setValues({}); setResults({}); }}>
+          Reset
+        </button>
+        <button type="button" className="pv-btn" onClick={onClose}>
+          Close review
+        </button>
       </div>
     </div>
   );
@@ -601,56 +909,120 @@ function StructureDrill({ pieces, zhGloss, structNote, skeleton }) {
   const [placed, setPlaced] = useState([]);
   const [bank, setBank] = useState(() => shuffle(pieces.map((p) => p.id)));
   const [feedback, setFeedback] = useState('');
-  const correctTexts = pieces.map((p) => p.text);
 
   function place(id) {
-    setPlaced([...placed, id]);
+    setPlaced((prev) => [...prev, id]);
     setFeedback('');
   }
+
   function remove(id) {
-    setPlaced(placed.filter((p) => p !== id));
+    setPlaced((prev) => prev.filter((p) => p !== id));
     setFeedback('');
   }
+
   function check() {
-    // Compare chunk TEXT, so two identical chunks swapped aren't marked wrong.
-    const ok = placed.length === correctTexts.length && placed.every((id, i) => pieces[id].text === correctTexts[i]);
-    setFeedback(ok ? '✓ Correct order.' : placed.length < correctTexts.length ? `Keep going — ${correctTexts.length - placed.length} left.` : '✗ Not quite — remove a chip and try again.');
+    if (placed.length < pieces.length) {
+      setFeedback(`Keep going — ${pieces.length - placed.length} left.`);
+      return;
+    }
+    const ok = placed.every((id, i) => pieces[id].text === pieces[i].text);
+    setFeedback(ok ? '✓ Correct order.' : '✗ Not quite — remove a chip and try again.');
   }
+
   function reset() {
     setPlaced([]);
     setBank(shuffle(pieces.map((p) => p.id)));
     setFeedback('');
   }
 
-  const chipStyle = { fontSize: 14, padding: '7px 12px', borderRadius: 8, background: 'var(--bg)', border: '1px solid var(--line)', color: 'var(--ink)', textAlign: 'left' };
+  const chipStyle = (white) => ({
+    fontSize: 13,
+    padding: '7px 11px',
+    borderRadius: 4,
+    background: white ? 'var(--surface)' : 'var(--bg)',
+    border: '1px solid var(--line)',
+    color: 'var(--ink)',
+    textAlign: 'left',
+  });
 
   return (
-    <Section title="Build the sentence" right="structure drill">
-      <div style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 14, padding: '20px 22px', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <div style={{ fontSize: 13.5, color: 'var(--muted)', borderBottom: '1px solid var(--line)', paddingBottom: 12 }}>{zhGloss}</div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {skeleton.map((t, i) => (
-            <span key={i} style={{ padding: '3px 9px', borderRadius: 999, background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600, fontSize: 12.5 }}>{t}</span>
-          ))}
-        </div>
-        <p style={{ margin: 0, fontSize: 13.5, color: 'var(--muted)' }}>{structNote}</p>
-        <div style={{ minHeight: 48, border: '1px dashed var(--line)', borderRadius: 10, padding: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {placed.length === 0 && <span style={{ color: 'var(--muted)', fontSize: 13, fontStyle: 'italic' }}>Tap chips below to build the sentence here</span>}
-          {placed.map((id) => (
-            <button type="button" key={id} style={chipStyle} onClick={() => remove(id)} aria-label={`Remove: ${pieces[id].text}`}>{pieces[id].text}</button>
-          ))}
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {bank.filter((id) => !placed.includes(id)).map((id) => (
-            <button type="button" key={id} style={chipStyle} onClick={() => place(id)}>{pieces[id].text}</button>
-          ))}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button style={primaryBtn} onClick={check}>Check order</button>
-          <button style={btnStyle} onClick={reset}>Reset</button>
-        </div>
-        <div aria-live="polite" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, color: feedback.startsWith('✓') ? 'var(--good)' : 'var(--bad)' }}>{feedback}</div>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' }}>
+        <span>Build the sentence</span>
+        <span>{placed.length} of {pieces.length} placed</span>
       </div>
-    </Section>
+
+      <div className="pv-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {zhGloss && (
+          <div style={{ fontSize: 13, color: 'var(--muted)', paddingBottom: 10, borderBottom: '1px solid var(--line)' }}>
+            {zhGloss}
+          </div>
+        )}
+        {skeleton.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {skeleton.map((t, i) => (
+              <span key={i} className="pv-tag" style={{ fontSize: 11, fontWeight: 500 }}>
+                {t}
+              </span>
+            ))}
+          </div>
+        )}
+        {structNote && <p style={{ margin: 0, fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.45 }}>{structNote}</p>}
+
+        <div
+          style={{
+            minHeight: 70,
+            border: '1.5px dashed var(--accent)',
+            borderRadius: 4,
+            padding: 8,
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 6,
+            alignContent: 'flex-start',
+          }}
+        >
+          {placed.length === 0 && (
+            <span style={{ color: 'var(--muted)', fontSize: 12.5 }}>
+              Tap chips below to build the sentence here
+            </span>
+          )}
+          {placed.map((id) => (
+            <button key={id} type="button" style={chipStyle(true)} onClick={() => remove(id)}>
+              {pieces[id].text}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {bank
+            .filter((id) => !placed.includes(id))
+            .map((id) => (
+              <button key={id} type="button" style={chipStyle(false)} onClick={() => place(id)}>
+                {pieces[id].text}
+              </button>
+            ))}
+        </div>
+
+        <div
+          aria-live="polite"
+          style={{
+            fontSize: 12.5,
+            minHeight: 18,
+            color: feedback.startsWith('✓') ? 'var(--gt)' : feedback.startsWith('✗') ? 'var(--bad)' : 'var(--muted)',
+          }}
+        >
+          {feedback}
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button type="button" className="pv-btn pv-btn-primary" style={{ flex: 1 }} onClick={check}>
+          Check order
+        </button>
+        <button type="button" className="pv-btn" onClick={reset}>
+          Reset
+        </button>
+      </div>
+    </section>
   );
 }

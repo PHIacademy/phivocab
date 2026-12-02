@@ -1,7 +1,6 @@
 -- ========================================================================
--- Vocab Drill Platform — schema + row-level security
--- Run this once in the Supabase SQL editor on a FRESH project.
--- (Existing project? run migration-001-security-and-integrity.sql instead.)
+-- Vocab Drill Platform — schema + row-level security (v0.2)
+-- Run this once in the Supabase SQL editor on a fresh project.
 -- ========================================================================
 
 -- ---------- cohorts (classes / levels) ----------
@@ -35,7 +34,7 @@ create table units (
   blanks jsonb not null default '[]',            -- [{sentence, answer}]
   structure_pieces jsonb not null default '[]',  -- [string]
   structure_skeleton jsonb not null default '[]',-- [string]
-  cohort_id uuid references cohorts(id),         -- null = visible to all cohorts
+  cohort_id uuid references cohorts(id) on delete set null, -- null = visible to all cohorts
   created_by uuid references auth.users(id) on delete set null,
   created_at timestamptz default now(),
   updated_at timestamptz default now()
@@ -48,7 +47,7 @@ create table progress (
   unit_id text not null references units(id) on delete cascade,
   drill_type text not null check (drill_type in ('recall','blank')),
   item_key text not null,             -- the word (recall) or sentence (blank)
-  history jsonb not null default '[]',-- last N booleans, oldest first (N=5 recall, 3 blank)
+  history jsonb not null default '[]',-- last up to 5 (recall) or 3 (blank) booleans, oldest first
   mastered_at timestamptz,
   updated_at timestamptz default now(),
   unique (user_id, unit_id, drill_type, item_key)
@@ -67,12 +66,6 @@ alter table profiles enable row level security;
 alter table units enable row level security;
 alter table progress enable row level security;
 
--- Helper: is the current user a teacher, and which cohort(s) do they teach?
--- SECURITY DEFINER is required here: these functions query profiles/cohorts,
--- tables that have RLS policies which call these same functions — without
--- SECURITY DEFINER that's infinite recursion (Postgres error 54001, "stack
--- depth limit exceeded"). Running as the function owner bypasses RLS for
--- the query inside the function body, breaking the cycle.
 create or replace function is_teacher()
 returns boolean
 language sql
@@ -116,9 +109,8 @@ create policy "teachers read profiles in their cohort"
   on profiles for select
   using (is_teacher() and teaches_cohort(cohort_id));
 
--- Profile rows are created AND changed only by the provisioning script using
--- the service_role key, which bypasses RLS. There is deliberately NO update
--- policy: otherwise a student could set their own role to 'teacher'.
+-- Profile rows are created by the provisioning script using the
+-- service_role key; users cannot self-update role or cohort_id.
 
 -- ---------- units ----------
 create policy "read units for my cohort"
@@ -133,17 +125,15 @@ create policy "teachers create units"
   on units for insert
   with check (
     is_teacher()
-    and created_by = auth.uid()
+    and (created_by is null or created_by = auth.uid())
     and (cohort_id is null or teaches_cohort(cohort_id))
   );
 
--- Units with no owner (imported without createdBy) are editable by any teacher.
 create policy "teachers update their own units"
   on units for update
   using (is_teacher() and (created_by = auth.uid() or created_by is null))
   with check (
     is_teacher()
-    and (created_by = auth.uid() or created_by is null)
     and (cohort_id is null or teaches_cohort(cohort_id))
   );
 
@@ -165,23 +155,3 @@ create policy "teachers read progress for their cohort's students"
       where p.cohort_id in (select id from cohorts where teacher_id = auth.uid())
     )
   );
-
--- ---------- dashboard aggregate ----------
--- One row per student (attempted / mastered item counts). SECURITY INVOKER, so
--- the caller's RLS applies and a teacher only sees their own cohorts.
-create or replace function cohort_mastery(target_cohort uuid)
-returns table (user_id uuid, attempted bigint, mastered bigint)
-language sql
-stable
-security invoker
-set search_path = public
-as $$
-  select p.user_id,
-         count(*)                                    as attempted,
-         count(*) filter (where p.mastered_at is not null) as mastered
-  from progress p
-  where p.user_id in (
-    select id from profiles where cohort_id = target_cohort and role = 'student'
-  )
-  group by p.user_id;
-$$;

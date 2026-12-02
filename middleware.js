@@ -1,62 +1,79 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse } from 'next/server';
 
-// Refreshes the Supabase session, sends signed-out visitors to /login, and
-// keeps students out of the teacher dashboard.
+function redirectWithCookies(url, sourceRes) {
+  const redirectRes = NextResponse.redirect(url);
+  sourceRes.cookies.getAll().forEach((cookie) => {
+    redirectRes.cookies.set(cookie);
+  });
+  return redirectRes;
+}
+
+// Validates the Supabase user via getUser() (which refreshes expired tokens)
+// and enforces route authentication + role access across /, /login, /drill, and /dashboard.
 export async function middleware(req) {
-  let res = NextResponse.next({ request: req });
+  let res = NextResponse.next();
 
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-    {
-      cookies: {
-        getAll() {
-          return req.cookies.getAll();
-        },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value }) => req.cookies.set(name, value));
-          res = NextResponse.next({ request: req });
-          cookiesToSet.forEach(({ name, value, options }) => res.cookies.set(name, value, options));
-        },
-      },
-    }
-  );
-
-  // getUser() validates the token with Supabase (getSession() only trusts the
-  // cookie) and performs the refresh, so use it for any access decision.
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  const path = req.nextUrl.pathname;
-
-  // Redirect while carrying over any cookies refreshed during this request.
-  function redirect(pathname, params = {}) {
-    const url = req.nextUrl.clone();
-    url.pathname = pathname;
-    url.search = '';
-    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-    const out = NextResponse.redirect(url);
-    res.cookies.getAll().forEach((c) => out.cookies.set(c));
-    return out;
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) {
+    throw new Error('Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY.');
   }
+
+  const supabase = createServerClient(url, anonKey, {
+    cookies: {
+      get(name) {
+        return req.cookies.get(name)?.value;
+      },
+      set(name, value, options) {
+        req.cookies.set({ name, value, ...options });
+        res.cookies.set({ name, value, ...options });
+      },
+      remove(name, options) {
+        req.cookies.set({ name, value: '', ...options });
+        res.cookies.set({ name, value: '', ...options });
+      },
+    },
+  });
+
+  const { data: { user } } = await supabase.auth.getUser();
+  const path = req.nextUrl.pathname;
 
   const isProtected = path.startsWith('/drill') || path.startsWith('/dashboard');
   if (isProtected && !user) {
-    return redirect('/login', { next: path + req.nextUrl.search });
+    const loginUrl = req.nextUrl.clone();
+    loginUrl.pathname = '/login';
+    loginUrl.searchParams.set('next', path);
+    return redirectWithCookies(loginUrl, res);
   }
 
-  // Teacher-only area. RLS still protects the data; this stops students from
-  // seeing the teacher UI at all.
-  if (user && path.startsWith('/dashboard')) {
-    const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).maybeSingle();
-    if (profile?.role !== 'teacher') return redirect('/drill');
+  if (user && (path.startsWith('/dashboard') || path === '/login')) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', user.id)
+      .single();
+
+    const isTeacher = profile?.role === 'teacher';
+
+    if (path.startsWith('/dashboard') && !isTeacher) {
+      const drillUrl = req.nextUrl.clone();
+      drillUrl.pathname = '/drill';
+      drillUrl.search = '';
+      return redirectWithCookies(drillUrl, res);
+    }
+
+    if (path === '/login') {
+      const homeUrl = req.nextUrl.clone();
+      homeUrl.pathname = isTeacher ? '/dashboard' : '/drill';
+      homeUrl.search = '';
+      return redirectWithCookies(homeUrl, res);
+    }
   }
 
   return res;
 }
 
-// '/' is included so the session is refreshed before app/page.js reads it.
 export const config = {
-  matcher: ['/', '/drill/:path*', '/dashboard/:path*'],
+  matcher: ['/', '/login', '/drill/:path*', '/dashboard/:path*'],
 };

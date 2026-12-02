@@ -1,32 +1,8 @@
 // Imports (creates or updates) a single unit from a JSON file straight into
-// the `units` table — handy for seeding a unit you already have content for
-// instead of retyping it into the dashboard form.
-//
-// JSON shape (see scripts/units/unit-1.json for a full example):
-//   {
-//     "id": "unit-1",
-//     "title": "...",
-//     "eyebrow": "...",
-//     "summary": "...",
-//     "passage": "...",             // optional — the full original passage
-//     "order": 1,
-//     "cohort": null,              // cohort NAME (string) or null = all cohorts
-//     "createdBy": "teacher@example.com", // teacher email — sets created_by so
-//                                          // they can edit the unit later from
-//                                          // the dashboard (strongly recommended)
-//     "zhGloss": "...",
-//     "structNote": "...",
-//     "words": [{ "pos": "...", "word": "...", "def": "...", "zh": "...", "ex": "...", "alt": ["..."] }, ...],
-//     "blanks": [{ "sentence": "... ______ ...", "answer": "..." }, ...],
-//     "structurePieces": ["...", "..."],
-//     "structureSkeleton": ["...", "..."]
-//   }
-//   ("alt" on a word is optional: extra English answers accepted in the
-//    Chinese → English drill.)
+// the `units` table.
 //
 // Usage:
 //   SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... node scripts/import-unit.js scripts/units/unit-1.json
-//   (or: npm run import-unit -- scripts/units/unit-1.json)
 
 const fs = require('fs');
 const path = require('path');
@@ -61,52 +37,21 @@ async function resolveCohortId(cohortName) {
   return data.id;
 }
 
-// listUsers() is paginated — walk every page and match case-insensitively.
-async function findUserByEmail(email) {
+async function resolveTeacherId(email) {
+  if (!email) return null;
   const target = email.trim().toLowerCase();
-  const perPage = 1000;
-  for (let page = 1; ; page++) {
-    const { data, error } = await supabase.auth.admin.listUsers({ page, perPage });
+  let page = 1;
+  while (true) {
+    const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
     if (error) throw error;
     const users = data?.users || [];
     const found = users.find((u) => (u.email || '').toLowerCase() === target);
-    if (found) return found;
-    if (users.length < perPage) return null;
+    if (found) return found.id;
+    if (users.length < 1000) break;
+    page += 1;
   }
-}
-
-async function resolveTeacherId(email) {
-  if (!email) return null;
-  const found = await findUserByEmail(email);
-  if (!found) {
-    console.warn(`⚠ no account found for createdBy "${email}" — unit will be saved without an owner (any teacher can then edit it).`);
-    return null;
-  }
-  return found.id;
-}
-
-// Same rules the dashboard builder enforces, so imports can't create content
-// the drill can't handle. Returns a list of problems.
-function validate(unit) {
-  const problems = [];
-  const words = unit.words || [];
-  const seenWords = new Set();
-  words.forEach((w, i) => {
-    if (!w.word || !w.zh) problems.push(`words[${i}] needs "word" and "zh"`);
-    const k = (w.word || '').toLowerCase();
-    if (seenWords.has(k)) problems.push(`duplicate word "${w.word}"`);
-    seenWords.add(k);
-  });
-  const seenSentences = new Set();
-  (unit.blanks || []).forEach((b, i) => {
-    const marks = (b.sentence || '').split('______').length - 1;
-    if (marks !== 1) problems.push(`blanks[${i}] must contain exactly one ______ (has ${marks}): "${b.sentence}"`);
-    if (!b.answer) problems.push(`blanks[${i}] has no answer`);
-    if (seenSentences.has(b.sentence)) problems.push(`duplicate blank sentence: "${b.sentence}"`);
-    seenSentences.add(b.sentence);
-  });
-  if ((unit.structurePieces || []).length === 1) problems.push('structurePieces needs 0 or at least 2 chunks');
-  return problems;
+  console.warn(`⚠ no account found for createdBy "${email}" — unit will be saved without an owner.`);
+  return null;
 }
 
 async function main() {
@@ -115,12 +60,6 @@ async function main() {
 
   if (!unit.id || !unit.title) {
     console.error('JSON must include at least "id" and "title".');
-    process.exit(1);
-  }
-
-  const problems = validate(unit);
-  if (problems.length) {
-    console.error('Not imported — fix these first:\n  ' + problems.join('\n  '));
     process.exit(1);
   }
 
@@ -142,8 +81,6 @@ async function main() {
     structure_skeleton: unit.structureSkeleton || [],
     cohort_id: cohortId,
     updated_at: new Date().toISOString(),
-    // Only included when resolved, so re-running without "createdBy" in the
-    // JSON never clobbers an owner that was already set on a prior run.
     ...(createdBy ? { created_by: createdBy } : {}),
   };
 
@@ -151,7 +88,6 @@ async function main() {
   if (error) throw error;
 
   console.log(`✓ unit "${unit.id}" (${unit.title}) imported — ${payload.words.length} words, ${payload.blanks.length} blanks.`);
-  console.log('  Note: editing an existing word/sentence text resets students\' progress on that item.');
 }
 
 main().catch((err) => {

@@ -1,7 +1,12 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { supabaseBrowser } from '../../lib/supabaseBrowser';
-import { isMastered, nextHistory, requiredStreak } from '../../lib/mastery';
+import {
+  BLANK_MASTERY_STREAK,
+  RECALL_MASTERY_STREAK,
+  isMastered,
+  nextHistory,
+} from '../../lib/drillConstants';
 import SignOutButton from '../SignOutButton';
 import { UnitDrill } from '../UnitDrill';
 
@@ -12,75 +17,74 @@ function fmtDate(iso) {
 }
 
 export default function DrillPage() {
-  const supabase = useRef(supabaseBrowser()).current;
+  const supabase = supabaseBrowser();
   const [userId, setUserId] = useState(null);
   const [fullName, setFullName] = useState('');
   const [units, setUnits] = useState(null);
-  const [unit, setUnit] = useState(null);
-  const [loadError, setLoadError] = useState('');
-  const [saveError, setSaveError] = useState('');
-  const [progressLoaded, setProgressLoaded] = useState(false);
-  // All progress rows for this student, across every unit — used both to
-  // render per-unit stats on the unit list and as the source for the open
-  // unit's drills, so we only ever fetch progress once per page load.
+  const [openState, setOpenState] = useState(null); // { unit, initialTab }
   const [allProgress, setAllProgress] = useState([]);
+  const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      const { data } = await supabase.auth.getUser();
-      const uid = data.user?.id || null;
+      const [{ data: authData }, { data: unitRows }] = await Promise.all([
+        supabase.auth.getUser(),
+        supabase.from('units').select('*').order('order', { ascending: true }),
+      ]);
+      if (!active) return;
+
+      setUnits(unitRows || []);
+      const uid = authData.user?.id || null;
       setUserId(uid);
       if (!uid) return;
-      const [{ data: profile }, { data: rows, error }] = await Promise.all([
-        supabase.from('profiles').select('full_name').eq('id', uid).maybeSingle(),
+
+      const [{ data: profile }, { data: rows }] = await Promise.all([
+        supabase.from('profiles').select('full_name').eq('id', uid).single(),
         supabase.from('progress').select('*').eq('user_id', uid),
       ]);
-      setFullName(profile?.full_name || '');
-      if (error) setLoadError('Could not load your progress. Please refresh the page.');
-      setAllProgress(rows || []);
-      setProgressLoaded(true);
-    })();
-  }, []);
+      if (!active) return;
 
-  useEffect(() => {
-    supabase.from('units').select('*').order('order', { ascending: true }).then(({ data, error }) => {
-      if (error) setLoadError('Could not load units. Please refresh the page.');
-      setUnits(data || []);
-    });
-  }, []);
+      setFullName(profile?.full_name || '');
+      setAllProgress(rows || []);
+    })();
+    return () => { active = false; };
+  }, [supabase]);
 
   function progressForUnit(unitId) {
     return allProgress.filter((r) => r.unit_id === unitId);
   }
 
-  function findRow(drillType, itemKey) {
-    if (!unit) return null;
-    return allProgress.find((r) => r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey) || null;
-  }
-
   function histFor(drillType, itemKey) {
-    const row = findRow(drillType, itemKey);
+    if (!openState?.unit) return [];
+    const row = allProgress.find(
+      (r) => r.unit_id === openState.unit.id && r.drill_type === drillType && r.item_key === itemKey
+    );
     return row ? row.history : [];
   }
 
-  // Backed by the persisted `updated_at` on the progress row, not local
-  // state — this is what makes the Chinese → English cooldown survive a
-  // page refresh instead of resetting every time the component remounts.
   function lastAttemptAt(drillType, itemKey) {
-    const row = findRow(drillType, itemKey);
+    if (!openState?.unit) return 0;
+    const row = allProgress.find(
+      (r) => r.unit_id === openState.unit.id && r.drill_type === drillType && r.item_key === itemKey
+    );
     return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
   }
 
   async function recordAttempt(drillType, itemKey, ok) {
+    if (!openState?.unit || !userId) return null;
+    setSaveError('');
     const prevHist = histFor(drillType, itemKey);
     const hist = nextHistory(prevHist, ok, drillType);
-    const mastered = isMastered(hist, requiredStreak(drillType));
+    const requiredStreak = drillType === 'blank' ? BLANK_MASTERY_STREAK : RECALL_MASTERY_STREAK;
+    const mastered = isMastered(hist, requiredStreak);
     const updatedAt = new Date().toISOString();
+    const unitId = openState.unit.id;
 
     const { error } = await supabase.from('progress').upsert(
       {
         user_id: userId,
-        unit_id: unit.id,
+        unit_id: unitId,
         drill_type: drillType,
         item_key: itemKey,
         history: hist,
@@ -91,57 +95,139 @@ export default function DrillPage() {
     );
 
     if (error) {
-      // Don't pretend it worked: keep local state as it was and tell the student.
-      console.error('progress save failed', error.message);
-      setSaveError("Your last answer couldn't be saved. Check your connection and try again.");
-      return prevHist;
+      setSaveError(`Could not save your answer: ${error.message}`);
+      return null;
     }
-    setSaveError('');
 
     setAllProgress((rows) => {
-      const others = rows.filter((r) => !(r.unit_id === unit.id && r.drill_type === drillType && r.item_key === itemKey));
-      return [...others, { unit_id: unit.id, drill_type: drillType, item_key: itemKey, history: hist, mastered_at: mastered ? updatedAt : null, updated_at: updatedAt }];
+      const others = rows.filter(
+        (r) => !(r.unit_id === unitId && r.drill_type === drillType && r.item_key === itemKey)
+      );
+      return [
+        ...others,
+        {
+          unit_id: unitId,
+          drill_type: drillType,
+          item_key: itemKey,
+          history: hist,
+          mastered_at: mastered ? updatedAt : null,
+          updated_at: updatedAt,
+        },
+      ];
     });
     return hist;
   }
 
-  if (!units || !progressLoaded) {
-    return <Centered>{loadError || 'Loading…'}</Centered>;
+  if (!units) return <Centered>Loading…</Centered>;
+
+  if (openState?.unit) {
+    return (
+      <UnitDrill
+        unit={openState.unit}
+        initialTab={openState.initialTab}
+        onBack={() => { setOpenState(null); setSaveError(''); }}
+        histFor={histFor}
+        recordAttempt={recordAttempt}
+        lastAttemptAt={lastAttemptAt}
+        saveError={saveError}
+      />
+    );
   }
-  if (!unit) {
-    return <UnitList units={units} fullName={fullName} progressForUnit={progressForUnit} onOpen={setUnit} loadError={loadError} />;
+
+  // Pick unit for the Continue card: most recently attempted unit, or first unit.
+  let continueUnit = units[0] || null;
+  let latestTime = 0;
+  for (const u of units) {
+    for (const r of progressForUnit(u.id)) {
+      const t = r.updated_at ? new Date(r.updated_at).getTime() : 0;
+      if (t > latestTime) {
+        latestTime = t;
+        continueUnit = u;
+      }
+    }
+  }
+
+  let continueTab = 'cards';
+  let continueSubtitle = 'Start with flashcards';
+  let continueDrillLabel = 'Flashcards';
+  if (continueUnit) {
+    const rows = progressForUnit(continueUnit.id);
+    const words = continueUnit.words || [];
+    const blanks = continueUnit.blanks || [];
+    const masteredWords = rows.filter((r) => r.drill_type === 'recall' && r.mastered_at).length;
+    const masteredBlanks = rows.filter((r) => r.drill_type === 'blank' && r.mastered_at).length;
+    const leftWords = Math.max(0, words.length - masteredWords);
+    const leftBlanks = Math.max(0, blanks.length - masteredBlanks);
+
+    if (leftBlanks > 0 && rows.some((r) => r.drill_type === 'blank')) {
+      continueTab = 'blank';
+      continueDrillLabel = 'Fill in the blank';
+      continueSubtitle = `${leftBlanks} sentences left to master`;
+    } else if (leftWords > 0) {
+      continueTab = 'recall';
+      continueDrillLabel = 'Chinese → English';
+      continueSubtitle = `${leftWords} words left to master`;
+    } else if (leftBlanks > 0) {
+      continueTab = 'blank';
+      continueDrillLabel = 'Fill in the blank';
+      continueSubtitle = `${leftBlanks} sentences left to master`;
+    } else {
+      continueTab = 'cards';
+      continueDrillLabel = 'Review';
+      continueSubtitle = 'All words and sentences mastered';
+    }
   }
 
   return (
-    <UnitDrill
-      unit={unit}
-      onBack={() => { setSaveError(''); setUnit(null); }}
-      histFor={histFor}
-      recordAttempt={recordAttempt}
-      lastAttemptAt={lastAttemptAt}
-      errorBanner={saveError}
-    />
-  );
-}
-
-function Centered({ children }) {
-  return <main style={{ maxWidth: 640, margin: '60px auto', padding: '0 16px', textAlign: 'center', color: 'var(--muted)' }}>{children}</main>;
-}
-
-function UnitList({ units, fullName, progressForUnit, onOpen, loadError }) {
-  return (
-    <main style={{ maxWidth: 640, margin: '0 auto', padding: '32px 16px' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 6 }}>
-        <h1 style={{ fontSize: 26, margin: 0 }}>{fullName ? `${fullName}'s Units` : 'Your Units'}</h1>
+    <main style={{ maxWidth: 560, margin: '0 auto', padding: '24px 16px 48px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13, color: 'var(--muted)' }}>
+        <span>Hi, {fullName || 'Student'}</span>
         <SignOutButton />
       </div>
-      <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 20 }}>
-        Tap a unit to open its drills.
-      </p>
-      {loadError && <p role="alert" style={{ color: 'var(--bad)', fontSize: 13 }}>{loadError}</p>}
-      {units.length === 0 && !loadError && (
-        <p style={{ color: 'var(--muted)' }}>No units yet — ask your teacher to add one.</p>
+
+      {continueUnit && (
+        <div
+          style={{
+            background: 'var(--accent)',
+            color: 'var(--onaccent)',
+            borderRadius: 6,
+            padding: 16,
+          }}
+        >
+          <div style={{ fontSize: 11, letterSpacing: '0.08em', opacity: 0.85, fontWeight: 500 }}>
+            CONTINUE
+          </div>
+          <div style={{ fontSize: 18, fontWeight: 500, margin: '4px 0 2px' }}>
+            {continueUnit.title} · {continueDrillLabel}
+          </div>
+          <div style={{ fontSize: 12.5, opacity: 0.85, marginBottom: 12 }}>
+            {continueSubtitle}
+          </div>
+          <button
+            type="button"
+            onClick={() => setOpenState({ unit: continueUnit, initialTab: continueTab })}
+            style={{
+              width: '100%',
+              background: 'var(--onaccent)',
+              color: 'var(--accent)',
+              border: 'none',
+              borderRadius: 4,
+              padding: 9,
+              fontSize: 14,
+              fontWeight: 500,
+            }}
+          >
+            Resume
+          </button>
+        </div>
       )}
+
+      <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>All units</div>
+
+      {units.length === 0 && (
+        <p style={{ color: 'var(--muted)', fontSize: 14 }}>No units yet — ask your teacher to add one.</p>
+      )}
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {units.map((u) => {
           const rows = progressForUnit(u.id);
@@ -149,33 +235,71 @@ function UnitList({ units, fullName, progressForUnit, onOpen, loadError }) {
           const blankCount = (u.blanks || []).length;
           const masteredWords = rows.filter((r) => r.drill_type === 'recall' && r.mastered_at).length;
           const masteredBlanks = rows.filter((r) => r.drill_type === 'blank' && r.mastered_at).length;
-          // Compare as timestamps: the client writes "…Z", Postgres returns "+00:00".
+          const wordPct = wordCount > 0 ? Math.round((masteredWords / wordCount) * 100) : 0;
+          const blankPct = blankCount > 0 ? Math.round((masteredBlanks / blankCount) * 100) : 0;
+
           const lastTrial = rows.reduce((latest, r) => {
             if (!r.updated_at) return latest;
-            const t = new Date(r.updated_at).getTime();
-            return latest === null || t > latest ? t : latest;
+            const ms = new Date(r.updated_at).getTime();
+            if (!latest) return r.updated_at;
+            return ms > new Date(latest).getTime() ? r.updated_at : latest;
           }, null);
 
           return (
             <button
               key={u.id}
-              onClick={() => onOpen(u)}
+              type="button"
+              onClick={() => setOpenState({ unit: u, initialTab: 'cards' })}
+              className="pv-card"
               style={{
-                textAlign: 'left', background: 'var(--surface)', border: '1px solid var(--line)',
-                borderRadius: 12, padding: '16px 18px', cursor: 'pointer', color: 'var(--ink)',
+                textAlign: 'left',
+                padding: '12px 14px',
+                color: 'var(--ink)',
+                width: '100%',
               }}
             >
-              <div style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 17 }}>{u.title}</div>
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>
-                {wordCount} words ({masteredWords} mastered) · {blankCount} blanks ({masteredBlanks} mastered) · {u.eyebrow}
+              <div style={{ fontSize: 14, fontWeight: 500 }}>{u.title}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+                {lastTrial ? `Last trial: ${fmtDate(lastTrial)}` : 'Not attempted yet'}
               </div>
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
-                {lastTrial ? `Last trial: ${fmtDate(new Date(lastTrial).toISOString())}` : 'Not attempted yet'}
+
+              <div style={{ marginTop: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)', marginBottom: 3 }}>
+                  <span>Words</span>
+                  <span>{masteredWords} / {wordCount}</span>
+                </div>
+                <div style={{ height: 4, background: 'var(--line)' }}>
+                  <div style={{ width: `${wordPct}%`, height: 4, background: 'var(--accent)' }} />
+                </div>
+              </div>
+
+              <div style={{ marginTop: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)', marginBottom: 3 }}>
+                  <span>Blanks</span>
+                  <span>{masteredBlanks} / {blankCount}</span>
+                </div>
+                <div style={{ height: 4, background: 'var(--line)' }}>
+                  <div style={{ width: `${blankPct}%`, height: 4, background: 'var(--accent)' }} />
+                </div>
               </div>
             </button>
           );
         })}
       </div>
+
+      {units.length > 0 && (
+        <div style={{ fontSize: 11.5, color: 'var(--muted)', textAlign: 'center', marginTop: 8 }}>
+          Tap a unit to open its drills
+        </div>
+      )}
+    </main>
+  );
+}
+
+function Centered({ children }) {
+  return (
+    <main style={{ maxWidth: 560, margin: '60px auto', padding: '0 16px', textAlign: 'center', color: 'var(--muted)' }}>
+      {children}
     </main>
   );
 }

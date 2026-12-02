@@ -1,158 +1,232 @@
 'use client';
-import { Suspense, useEffect, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { supabaseBrowser } from '../../lib/supabaseBrowser';
-import { safeNext } from '../../lib/mastery';
-
-const CALLBACK_ERRORS = {
-  link_failed: 'That sign-in link did not work (it may have expired, been used already, or been opened in a different browser). Request a new code below.',
-  missing_code: 'That sign-in link was incomplete. Request a new code below.',
-};
-
-const inputStyle = {
-  padding: '10px 12px', borderRadius: 8, border: '1px solid var(--line)',
-  background: 'var(--surface)', color: 'var(--ink)', fontSize: 16, // 16px stops iOS zoom-on-focus
-};
-const primaryStyle = {
-  padding: '10px 14px', borderRadius: 9, border: '1px solid var(--accent)',
-  background: 'var(--accent)', color: '#fff', fontWeight: 600, fontSize: 14,
-};
-const linkStyle = { background: 'none', border: 'none', color: 'var(--accent)', fontSize: 13, padding: 0, textAlign: 'left' };
+import { sanitizeNextPath } from '../../lib/drillConstants';
 
 export default function LoginPage() {
-  return (
-    <Suspense fallback={<main style={{ padding: 32, color: 'var(--muted)' }}>Loading…</main>}>
-      <LoginForm />
-    </Suspense>
-  );
-}
-
-function friendlyError(message) {
-  const m = (message || '').toLowerCase();
-  if (m.includes('signup') || m.includes('not allowed')) return "That email hasn't been registered by your teacher yet.";
-  if (m.includes('rate limit') || m.includes('too many') || m.includes('after')) {
-    return 'Too many attempts — please wait a minute and try again.';
-  }
-  return message || 'Something went wrong. Please try again.';
-}
-
-function LoginForm() {
-  const params = useSearchParams();
-  const next = safeNext(params.get('next'), '/drill');
-  const [email, setEmail] = useState('');
+  const router = useRouter();
   const [step, setStep] = useState('email'); // 'email' | 'code'
+  const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
-  const [error, setError] = useState(CALLBACK_ERRORS[params.get('error')] || '');
-  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [bannerError, setBannerError] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [resendIn, setResendIn] = useState(0);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('error') === 'link_expired') {
+      setBannerError(true);
+    }
+  }, []);
+
+  useEffect(() => {
     if (resendIn <= 0) return;
-    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
-    return () => clearTimeout(t);
+    const id = setTimeout(() => setResendIn((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(id);
   }, [resendIn]);
 
-  async function sendCode(e) {
-    if (e) e.preventDefault();
-    if (busy) return;
-    setError('');
-    setBusy(true);
-    const cleanEmail = email.trim().toLowerCase();
-    const supabase = supabaseBrowser();
-    const { error } = await supabase.auth.signInWithOtp({
-      email: cleanEmail,
-      options: {
-        // The email contains BOTH a one-time code and a link (fallback).
-        emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}`,
-        shouldCreateUser: false, // provisioned accounts only — no open self-signup
-      },
-    });
-    setBusy(false);
-    if (error) {
-      setError(friendlyError(error.message));
-      return;
+  function getPostLoginDest(role) {
+    const rawNext = new URLSearchParams(window.location.search).get('next');
+    const safeNext = sanitizeNextPath(rawNext, '');
+    if (role === 'teacher') {
+      return safeNext && safeNext.startsWith('/dashboard') ? safeNext : '/dashboard';
     }
-    setEmail(cleanEmail);
-    setStep('code');
-    setCode('');
-    setResendIn(60);
+    if (safeNext && !safeNext.startsWith('/dashboard')) return safeNext;
+    return '/drill';
   }
 
-  async function verify(e) {
-    e.preventDefault();
-    if (busy) return;
+  async function requestCode(targetEmail) {
     setError('');
-    setBusy(true);
+    setSending(true);
     const supabase = supabaseBrowser();
-    const { data, error } = await supabase.auth.verifyOtp({ email, token: code.trim(), type: 'email' });
-    if (error || !data?.user) {
-      setBusy(false);
-      setError('That code is incorrect or has expired. Check the latest email, or request a new code.');
+    const rawNext = new URLSearchParams(window.location.search).get('next');
+    const safeNext = sanitizeNextPath(rawNext, '');
+    const callbackUrl = safeNext
+      ? `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeNext)}`
+      : `${window.location.origin}/auth/callback`;
+
+    const { error: otpErr } = await supabase.auth.signInWithOtp({
+      email: targetEmail.trim(),
+      options: {
+        emailRedirectTo: callbackUrl,
+        shouldCreateUser: false,
+      },
+    });
+    setSending(false);
+
+    if (otpErr) {
+      const msg = (otpErr.message || '').toLowerCase();
+      if (msg.includes('rate') || msg.includes('limit') || msg.includes('seconds')) {
+        setError('Too many attempts — wait a minute and try again.');
+      } else if (msg.includes('signup')) {
+        setError("That email hasn't been registered by your teacher yet.");
+      } else {
+        setError(otpErr.message);
+      }
+      return false;
+    }
+
+    setBannerError(false);
+    setCode('');
+    setResendIn(60);
+    setStep('code');
+    return true;
+  }
+
+  async function handleEmailSubmit(e) {
+    e.preventDefault();
+    await requestCode(email);
+  }
+
+  async function handleCodeSubmit(e) {
+    e.preventDefault();
+    const cleaned = code.replace(/\s+/g, '');
+    if (!/^\d{6,10}$/.test(cleaned)) {
+      setError("That code didn't work. Check it or send a new one.");
       return;
     }
-    const { data: profile } = await supabase.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
-    const dest = profile?.role === 'teacher' ? (next.startsWith('/dashboard') ? next : '/dashboard') : next;
-    // Full navigation so the server and middleware see the new session cookie.
-    window.location.assign(dest);
+    setError('');
+    setVerifying(true);
+    const supabase = supabaseBrowser();
+    const { data, error: verifyErr } = await supabase.auth.verifyOtp({
+      email: email.trim(),
+      token: cleaned,
+      type: 'email',
+    });
+
+    if (verifyErr || !data?.user) {
+      setVerifying(false);
+      const msg = (verifyErr?.message || '').toLowerCase();
+      if (msg.includes('rate') || msg.includes('limit')) {
+        setError('Too many attempts — wait a minute and try again.');
+      } else {
+        setError("That code didn't work. Check it or send a new one.");
+      }
+      return;
+    }
+
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', data.user.id)
+      .single();
+
+    setVerifying(false);
+    router.push(getPostLoginDest(profile?.role));
+    router.refresh();
   }
 
   return (
-    <main style={{ maxWidth: 400, margin: '80px auto', padding: '0 16px' }}>
-      <h1 style={{ fontSize: 24, marginBottom: 8 }}>Vocab Drill</h1>
-
+    <main style={{ maxWidth: 400, margin: '64px auto', padding: '0 16px' }}>
       {step === 'email' ? (
         <>
-          <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 24 }}>
-            Sign in with the email your teacher registered for you. We'll email you a sign-in code.
+          <div style={{ width: 32, height: 4, background: 'var(--accent)', marginBottom: 12 }} />
+          <h1 style={{ fontSize: 24, fontWeight: 500, margin: 0 }}>PhiVocab</h1>
+          <p style={{ color: 'var(--muted)', fontSize: 13, margin: '4px 0 18px', lineHeight: 1.5 }}>
+            Sign in with the email your teacher registered.
           </p>
-          <form onSubmit={sendCode} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)' }} htmlFor="email">Email</label>
-            <input
-              id="email"
-              type="email"
-              required
-              autoComplete="email"
-              placeholder="you@example.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              style={inputStyle}
-            />
-            <button type="submit" disabled={busy} style={primaryStyle}>
-              {busy ? 'Sending…' : 'Email me a code'}
-            </button>
-            <p role="alert" style={{ color: 'var(--bad)', fontSize: 13, minHeight: 18, margin: 0 }}>{error}</p>
-          </form>
+
+          {bannerError && (
+            <div className="pv-banner" style={{ marginBottom: 12 }}>
+              That sign-in link didn't work. It may have expired or been opened in a different browser. Request a new code below.
+            </div>
+          )}
+
+          <div className="pv-card">
+            <form onSubmit={handleEmailSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <label style={{ display: 'block' }}>
+                <span className="pv-lbl">Email</span>
+                <input
+                  type="email"
+                  required
+                  placeholder="name@school.edu.hk"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="pv-inp"
+                  style={{ width: '100%' }}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={sending}
+                className="pv-btn pv-btn-primary"
+                style={{ width: '100%', opacity: sending ? 0.6 : 1 }}
+              >
+                {sending ? 'Sending…' : 'Send code'}
+              </button>
+              {error && <p style={{ color: 'var(--bad)', fontSize: 13, margin: 0 }}>{error}</p>}
+            </form>
+          </div>
         </>
       ) : (
         <>
-          <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 24 }}>
-            We sent a sign-in code to <strong>{email}</strong>. Type it below — you can do this in any browser.
+          <button
+            type="button"
+            onClick={() => { setStep('email'); setError(''); }}
+            style={{
+              background: 'none', border: 'none', padding: 0, color: 'var(--accent)',
+              fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 4, marginBottom: 16,
+            }}
+          >
+            <i className="ti ti-arrow-left" aria-hidden="true" />
+            Use a different email
+          </button>
+
+          <h1 style={{ fontSize: 22, fontWeight: 500, margin: 0 }}>Check your email</h1>
+          <p style={{ color: 'var(--muted)', fontSize: 13, margin: '4px 0 18px', lineHeight: 1.5 }}>
+            We sent a sign-in code to <strong>{email}</strong>.
           </p>
-          <form onSubmit={verify} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)' }} htmlFor="code">Sign-in code</label>
-            <input
-              id="code"
-              required
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              pattern="[0-9]{6,10}"
-              maxLength={10}
-              placeholder="Enter code"
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-              style={{ ...inputStyle, letterSpacing: '0.3em', textAlign: 'center' }}
-            />
-            <button type="submit" disabled={busy || code.length < 6} style={primaryStyle}>
-              {busy ? 'Checking…' : 'Sign in'}
-            </button>
-            <p role="alert" style={{ color: 'var(--bad)', fontSize: 13, minHeight: 18, margin: 0 }}>{error}</p>
-            <button type="button" style={linkStyle} disabled={busy || resendIn > 0} onClick={sendCode}>
-              {resendIn > 0 ? `Send a new code (${resendIn}s)` : 'Send a new code'}
-            </button>
-            <button type="button" style={linkStyle} onClick={() => { setStep('email'); setError(''); }}>
-              Use a different email
-            </button>
-          </form>
+
+          <div className="pv-card">
+            <form onSubmit={handleCodeSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'block' }}>
+                <span className="pv-lbl">Sign-in code</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={10}
+                  required
+                  placeholder="000000"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  className={`pv-inp${error ? ' pv-inp-err' : ''}`}
+                  style={{
+                    width: '100%',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 20,
+                    letterSpacing: '0.2em',
+                  }}
+                />
+              </label>
+              {error && <div style={{ color: 'var(--bad)', fontSize: 12.5 }}>{error}</div>}
+              <button
+                type="submit"
+                disabled={verifying}
+                className="pv-btn pv-btn-primary"
+                style={{ width: '100%', marginTop: 2, opacity: verifying ? 0.6 : 1 }}
+              >
+                {verifying ? 'Signing in…' : 'Sign in'}
+              </button>
+              <div style={{ textAlign: 'center', marginTop: 4, fontSize: 12.5, color: 'var(--muted)' }}>
+                {resendIn > 0 ? (
+                  <span>Resend code in {resendIn}s</span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => requestCode(email)}
+                    style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', fontSize: 12.5 }}
+                  >
+                    Resend code
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
         </>
       )}
     </main>
