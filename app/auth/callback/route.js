@@ -3,10 +3,27 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { sanitizeNextPath } from '../../../lib/drillConstants';
 
+function getRequestOrigin(request) {
+  const url = new URL(request.url);
+  const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const host = forwardedHost || request.headers.get('host')?.trim();
+  if (!host) return url.origin;
+  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  const protocol = forwardedProto === 'https' || forwardedProto === 'http'
+    ? forwardedProto
+    : url.protocol.replace(/:$/, '');
+  try {
+    return new URL(`${protocol}://${host}`).origin;
+  } catch {
+    return url.origin;
+  }
+}
+
 // Handles legacy magic-link redirects: exchanges the code for a session,
 // checks for errors, sanitizes `next`, and routes by role.
 export async function GET(request) {
-  const { searchParams, origin } = new URL(request.url);
+  const { searchParams } = new URL(request.url);
+  const origin = getRequestOrigin(request);
   const code = searchParams.get('code');
   const next = sanitizeNextPath(searchParams.get('next'), '/drill');
 

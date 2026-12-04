@@ -40,6 +40,7 @@ export default function DashboardPage() {
   const [students, setStudents] = useState([]);
   const [progressByUser, setProgressByUser] = useState({});
   const [selectedStudent, setSelectedStudent] = useState(null);
+  const [loadingRoster, setLoadingRoster] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -76,33 +77,40 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!activeCohort) return;
     let active = true;
+    setLoadingRoster(true);
+    setStudents([]);
+    setProgressByUser({});
+    setSelectedStudent(null);
+
     (async () => {
-      const { data } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('cohort_id', activeCohort.id)
-        .eq('role', 'student');
+      try {
+        const { data } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('cohort_id', activeCohort.id)
+          .eq('role', 'student');
 
-      if (!active) return;
-      const list = data || [];
-      setStudents(list);
-      setSelectedStudent(null);
+        if (!active) return;
+        const list = data || [];
+        setStudents(list);
 
-      if (list.length === 0) {
-        setProgressByUser({});
-        return;
+        if (list.length === 0) {
+          return;
+        }
+
+        const ids = list.map((s) => s.id);
+        const rows = await fetchAllProgressForUsers(supabase, ids);
+        if (!active) return;
+
+        const grouped = {};
+        rows.forEach((r) => {
+          grouped[r.user_id] = grouped[r.user_id] || [];
+          grouped[r.user_id].push(r);
+        });
+        setProgressByUser(grouped);
+      } finally {
+        if (active) setLoadingRoster(false);
       }
-
-      const ids = list.map((s) => s.id);
-      const rows = await fetchAllProgressForUsers(supabase, ids);
-      if (!active) return;
-
-      const grouped = {};
-      rows.forEach((r) => {
-        grouped[r.user_id] = grouped[r.user_id] || [];
-        grouped[r.user_id].push(r);
-      });
-      setProgressByUser(grouped);
     })();
     return () => { active = false; };
   }, [activeCohort, supabase]);
@@ -174,9 +182,11 @@ export default function DashboardPage() {
 
           <div className={selectedStudent ? 'dashGrid dashGrid--split' : 'dashGrid'}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {students.length === 0 && (
+              {loadingRoster ? (
+                <p style={{ color: 'var(--muted)', fontSize: 14 }}>Loading roster…</p>
+              ) : students.length === 0 ? (
                 <p style={{ color: 'var(--muted)', fontSize: 14 }}>No students in this cohort yet.</p>
-              )}
+              ) : null}
               {students.map((s) => {
                 const pct = masteryPct(s.id);
                 const selected = selectedStudent?.id === s.id;

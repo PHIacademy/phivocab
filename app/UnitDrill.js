@@ -340,8 +340,7 @@ function FlashcardDeck({ words }) {
         <span>{safeIdx + 1} / {words.length}</span>
       </div>
 
-      <button
-        type="button"
+      <div
         onClick={() => setFlipped((f) => !f)}
         className="pv-card"
         style={{
@@ -349,49 +348,75 @@ function FlashcardDeck({ words }) {
           width: '100%',
           display: 'flex',
           flexDirection: 'column',
-          alignItems: flipped ? 'flex-start' : 'center',
-          justifyContent: 'center',
-          gap: 12,
-          textAlign: flipped ? 'left' : 'center',
-          padding: 22,
+          padding: 0,
           color: 'var(--ink)',
+          cursor: 'pointer',
         }}
       >
-        <div style={{ fontSize: 11, letterSpacing: '0.08em', color: 'var(--accent)', fontWeight: 500, textTransform: 'uppercase' }}>
-          {w.pos}
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            width: '100%',
+            padding: '16px 18px 0',
+          }}
+        >
+          <span style={{ fontSize: 11, letterSpacing: '0.08em', color: 'var(--accent)', fontWeight: 500, textTransform: 'uppercase' }}>
+            {w.pos}
+          </span>
+          <SayBtn word={w.word} />
         </div>
-        {!flipped ? (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setFlipped((f) => !f);
+          }}
+          aria-label={flipped ? 'Show word front' : 'Flip card to reveal meaning'}
+          style={{
+            flex: 1,
+            width: '100%',
+            background: 'none',
+            border: 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: flipped ? 'flex-start' : 'center',
+            justifyContent: 'center',
+            gap: 12,
+            textAlign: flipped ? 'left' : 'center',
+            padding: '10px 22px 22px',
+            color: 'var(--ink)',
+          }}
+        >
+          {!flipped ? (
+            <>
               <span style={{ fontSize: 32, fontWeight: 500 }}>{w.word}</span>
-              <SayBtn word={w.word} />
-            </div>
-            <div style={{ color: 'var(--muted)', fontSize: 12.5 }}>Tap to reveal the meaning</div>
-          </>
-        ) : (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ color: 'var(--muted)', fontSize: 12.5 }}>Tap to reveal the meaning</div>
+            </>
+          ) : (
+            <>
               <span style={{ fontSize: 26, fontWeight: 500 }}>{w.word}</span>
-              <SayBtn word={w.word} />
-            </div>
-            <div style={{ fontSize: 15 }}>{w.def}</div>
-            <div style={{ fontSize: 15, color: 'var(--muted)' }}>{w.zh}</div>
-            {w.ex && (
-              <div
-                style={{
-                  fontSize: 13,
-                  color: 'var(--muted)',
-                  borderLeft: '2px solid var(--soft)',
-                  paddingLeft: 12,
-                  lineHeight: 1.5,
-                }}
-              >
-                "{w.ex}"
-              </div>
-            )}
-          </>
-        )}
-      </button>
+              <div style={{ fontSize: 15 }}>{w.def}</div>
+              <div style={{ fontSize: 15, color: 'var(--muted)' }}>{w.zh}</div>
+              {w.ex && (
+                <div
+                  style={{
+                    fontSize: 13,
+                    color: 'var(--muted)',
+                    borderLeft: '2px solid var(--soft)',
+                    paddingLeft: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  "{w.ex}"
+                </div>
+              )}
+            </>
+          )}
+        </button>
+      </div>
 
       <div style={{ display: 'flex', gap: 8 }}>
         <button

@@ -127,6 +127,7 @@ function UnitBuilderForm() {
 
   function markDirty() {
     if (!dirty) setDirty(true);
+    if (error) setError('');
   }
 
   function updateWord(i, field, value) {
@@ -597,7 +598,7 @@ function UnitBuilderForm() {
 
       {tab === 'blanks' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {blankIssues.length > 0 && (
+          {!error && blankIssues.length > 0 && (
             <div className="pv-banner" role="alert">
               {blankIssues[0].message}
             </div>
