@@ -5,11 +5,12 @@ import {
   BLANK_MASTERY_STREAK,
   RECALL_COOLDOWN_MS,
   RECALL_MASTERY_STREAK,
+  blankItemKey,
   isMastered,
-  isRecallCorrect,
   normalizeAnswer,
   shuffle,
   trailingStreak,
+  wordItemKey,
 } from '../lib/drillConstants';
 import { StreakStrip } from './StreakStrip';
 
@@ -77,8 +78,8 @@ export function UnitDrill({
   const [passageOpen, setPassageOpen] = useState(false);
 
   const totalItems = words.length + blanks.length;
-  const masteredWordsCount = words.filter((w) => isMastered(histFor('recall', w.word), RECALL_MASTERY_STREAK)).length;
-  const masteredBlanksCount = blanks.filter((b) => isMastered(histFor('blank', b.sentence), BLANK_MASTERY_STREAK)).length;
+  const masteredWordsCount = words.filter((w) => isMastered(histFor('recall', wordItemKey(w)), RECALL_MASTERY_STREAK)).length;
+  const masteredBlanksCount = blanks.filter((b) => isMastered(histFor('blank', blankItemKey(b)), BLANK_MASTERY_STREAK)).length;
   const progressPct = totalItems > 0 ? Math.round(((masteredWordsCount + masteredBlanksCount) / totalItems) * 100) : 0;
 
   return (
@@ -467,7 +468,7 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   const [, setTick] = useState(0);
 
   useEffect(() => {
-    const active = words.filter((w) => !isMastered(histFor('recall', w.word), RECALL_MASTERY_STREAK));
+    const active = words.filter((w) => !isMastered(histFor('recall', wordItemKey(w)), RECALL_MASTERY_STREAK));
     setActiveWords(active);
     setOrder(shuffle(active.map((_, i) => i)));
     setIdx(0);
@@ -477,14 +478,15 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
   useEffect(() => {
     if (activeWords.length === 0) return;
     const w = activeWords[order[idx]];
-    if (w) setHist(histFor('recall', w.word));
+    if (w) setHist(histFor('recall', wordItemKey(w)));
     setInput('');
     setFeedback({ text: '', ok: null });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, order, activeWords]);
 
   const currentWord = activeWords[order[idx]];
-  const lastAttempt = currentWord && lastAttemptAt ? lastAttemptAt('recall', currentWord.word) : 0;
+  const currentKey = currentWord ? wordItemKey(currentWord) : '';
+  const lastAttempt = currentWord && lastAttemptAt ? lastAttemptAt('recall', currentKey) : 0;
   const cooldownRemaining = currentWord
     ? Math.max(0, RECALL_COOLDOWN_MS - (Date.now() - (lastAttempt || 0)))
     : 0;
@@ -499,7 +501,7 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
 
   const counts = Array.from({ length: RECALL_MASTERY_STREAK + 1 }, () => 0);
   words.forEach((w) => {
-    const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(histFor('recall', w.word)));
+    const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(histFor('recall', wordItemKey(w))));
     counts[streak] += 1;
   });
 
@@ -535,21 +537,21 @@ function RecallDeck({ words, histFor, recordAttempt, lastAttemptAt }) {
     // Empty box is not recorded (v0.2 spec).
     if (!normalizeAnswer(input)) return;
 
+    const itemKey = wordItemKey(w);
     setChecking(true);
-    const ok = isRecallCorrect(input, w);
-    const newHist = await recordAttempt('recall', w.word, ok);
+    const res = await recordAttempt('recall', itemKey, input);
     setChecking(false);
 
-    if (!newHist) return;
+    if (!res || res.cooldown) return;
+    const { ok, history: newHist } = res;
     setHist(newHist);
 
     if (isMastered(newHist, RECALL_MASTERY_STREAK)) {
       setFeedback({ text: '✓ mastered — moving on…', ok: true });
-      const masteredKey = w.word;
       setTimeout(() => {
         // Explicitly filter out the just-mastered word instead of reading stale closure histFor.
         setActiveWords((prev) => {
-          const remaining = prev.filter((item) => item.word !== masteredKey);
+          const remaining = prev.filter((item) => wordItemKey(item) !== itemKey);
           setOrder(shuffle(remaining.map((_, i) => i)));
           setIdx(0);
           return remaining;
@@ -668,7 +670,7 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
   function startRound() {
     const active = blanks
       .map((_, i) => i)
-      .filter((i) => !isMastered(histFor('blank', blanks[i].sentence), BLANK_MASTERY_STREAK));
+      .filter((i) => !isMastered(histFor('blank', blankItemKey(blanks[i])), BLANK_MASTERY_STREAK));
     const shuffled = shuffle(active);
     setBatch(shuffled.slice(0, BLANK_BATCH_SIZE));
     setQueue(shuffled.slice(BLANK_BATCH_SIZE));
@@ -685,7 +687,7 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
 
   const counts = Array.from({ length: BLANK_MASTERY_STREAK + 1 }, () => 0);
   blanks.forEach((b) => {
-    const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(histFor('blank', b.sentence)));
+    const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(histFor('blank', blankItemKey(b))));
     counts[streak] += 1;
   });
 
@@ -740,22 +742,27 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
   async function checkAll() {
     if (checking || checkedBatch) return;
     setChecking(true);
-    const nextResults = {};
 
-    for (const i of batch) {
-      const b = blanks[i];
-      const val = normalizeAnswer(values[i]);
-      if (!val) {
-        nextResults[i] = { skipped: true };
-        continue;
-      }
-      const ok = val === normalizeAnswer(b.answer);
-      const hist = await recordAttempt('blank', b.sentence, ok);
-      if (!hist) {
+    const outcomes = await Promise.all(
+      batch.map(async (i) => {
+        const b = blanks[i];
+        const rawVal = values[i] || '';
+        if (!normalizeAnswer(rawVal)) {
+          return [i, { skipped: true }];
+        }
+        const res = await recordAttempt('blank', blankItemKey(b), rawVal);
+        if (!res) return [i, null];
+        return [i, { ok: res.ok, hist: res.history, skipped: false }];
+      })
+    );
+
+    const nextResults = {};
+    for (const [i, entry] of outcomes) {
+      if (!entry) {
         setChecking(false);
         return;
       }
-      nextResults[i] = { ok, hist, skipped: false };
+      nextResults[i] = entry;
     }
 
     setResults(nextResults);
@@ -794,8 +801,9 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {batch.map((i) => {
           const b = blanks[i];
+          const bKey = blankItemKey(b);
           const r = results[i];
-          const streak = trailingStreak(histFor('blank', b.sentence));
+          const streak = trailingStreak(histFor('blank', bKey));
           const hintChars = streak === 0 ? 3 : streak === 1 ? 1 : 0;
           const borderColor = r && !r.skipped ? (r.ok ? 'var(--good)' : 'var(--bad)') : 'var(--line)';
           const displaySentence =
@@ -839,7 +847,7 @@ function BlankDrill({ blanks, histFor, recordAttempt }) {
                       : `✗ answer: ${b.answer}`}
                 </div>
               )}
-              <Dots hist={r && !r.skipped ? r.hist : histFor('blank', b.sentence)} slots={BLANK_MASTERY_STREAK} />
+              <Dots hist={r && !r.skipped ? r.hist : histFor('blank', bKey)} slots={BLANK_MASTERY_STREAK} />
             </div>
           );
         })}

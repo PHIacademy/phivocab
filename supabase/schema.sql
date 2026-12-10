@@ -30,8 +30,8 @@ create table units (
   zh_gloss text,
   struct_note text,
   passage text,                                  -- the full original reading passage
-  words jsonb not null default '[]',             -- [{pos, word, def, zh, ex, alt?}]
-  blanks jsonb not null default '[]',            -- [{sentence, answer}]
+  words jsonb not null default '[]',             -- [{id, pos, word, def, zh, ex, alt?}]
+  blanks jsonb not null default '[]',            -- [{id, sentence, answer}]
   structure_pieces jsonb not null default '[]',  -- [string]
   structure_skeleton jsonb not null default '[]',-- [string]
   cohort_id uuid references cohorts(id) on delete set null, -- null = visible to all cohorts
@@ -46,7 +46,7 @@ create table progress (
   user_id uuid not null references auth.users(id) on delete cascade,
   unit_id text not null references units(id) on delete cascade,
   drill_type text not null check (drill_type in ('recall','blank')),
-  item_key text not null,             -- the word (recall) or sentence (blank)
+  item_key text not null,             -- stable id from units.words[].id or units.blanks[].id
   history jsonb not null default '[]',-- last up to 5 (recall) or 3 (blank) booleans, oldest first
   mastered_at timestamptz,
   updated_at timestamptz default now(),
@@ -142,10 +142,9 @@ create policy "teachers delete their own units"
   using (is_teacher() and (created_by = auth.uid() or created_by is null));
 
 -- ---------- progress ----------
-create policy "a student manages their own progress"
-  on progress for all
-  using (user_id = auth.uid())
-  with check (user_id = auth.uid());
+create policy "a student reads their own progress"
+  on progress for select
+  using (user_id = auth.uid());
 
 create policy "teachers read progress for their cohort's students"
   on progress for select
@@ -155,3 +154,239 @@ create policy "teachers read progress for their cohort's students"
       where p.cohort_id in (select id from cohorts where teacher_id = auth.uid())
     )
   );
+
+-- ========================================================================
+-- Server-side aggregation & attempt recording
+-- ========================================================================
+
+create or replace view cohort_progress
+with (security_invoker = true)
+as
+select
+  p.id as user_id,
+  p.full_name,
+  p.cohort_id,
+  coalesce(totals.total_items, 0)::integer as total_items,
+  coalesce(prog.attempted_count, 0)::integer as attempted_count,
+  coalesce(prog.mastered_count, 0)::integer as mastered_count,
+  prog.last_activity_at,
+  case
+    when coalesce(prog.attempted_count, 0) = 0 then null
+    when coalesce(totals.total_items, 0) = 0 then 0
+    else least(
+      100,
+      round((coalesce(prog.mastered_count, 0)::numeric / totals.total_items::numeric) * 100)::integer
+    )
+  end as mastery_pct
+from profiles p
+left join lateral (
+  select coalesce(
+    sum(
+      (case when jsonb_typeof(u.words) = 'array' then jsonb_array_length(u.words) else 0 end) +
+      (case when jsonb_typeof(u.blanks) = 'array' then jsonb_array_length(u.blanks) else 0 end)
+    ),
+    0
+  )::integer as total_items
+  from units u
+  where u.cohort_id is null or u.cohort_id = p.cohort_id
+) totals on true
+left join lateral (
+  select
+    count(*)::integer as attempted_count,
+    count(*) filter (where pr.mastered_at is not null)::integer as mastered_count,
+    max(pr.updated_at) as last_activity_at
+  from progress pr
+  join units u on u.id = pr.unit_id
+  where pr.user_id = p.id
+    and (u.cohort_id is null or u.cohort_id = p.cohort_id)
+    and (
+      (pr.drill_type = 'recall' and exists (
+        select 1
+        from jsonb_array_elements(
+          case when jsonb_typeof(u.words) = 'array' then u.words else '[]'::jsonb end
+        ) as w
+        where coalesce(nullif(w->>'id', ''), w->>'word') = pr.item_key
+      ))
+      or
+      (pr.drill_type = 'blank' and exists (
+        select 1
+        from jsonb_array_elements(
+          case when jsonb_typeof(u.blanks) = 'array' then u.blanks else '[]'::jsonb end
+        ) as b
+        where coalesce(nullif(b->>'id', ''), b->>'sentence') = pr.item_key
+      ))
+    )
+) prog on true
+where p.role = 'student';
+
+grant select on cohort_progress to authenticated;
+
+create or replace function record_attempt(
+  p_unit_id text,
+  p_drill_type text,
+  p_item_key text,
+  p_answer text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_now timestamptz := now();
+  v_answer text;
+  v_unit units%rowtype;
+  v_cohort_id uuid;
+  v_role text;
+  v_item jsonb;
+  v_ok boolean;
+  v_prev_history jsonb := '[]'::jsonb;
+  v_prev_updated_at timestamptz;
+  v_elapsed_ms integer;
+  v_retry_ms integer;
+  v_required integer;
+  v_new_history jsonb;
+  v_mastered boolean;
+  v_mastered_at timestamptz;
+  v_updated_at timestamptz;
+begin
+  if v_user_id is null then
+    raise exception 'Authentication required.' using errcode = '42501';
+  end if;
+
+  if p_drill_type not in ('recall', 'blank') then
+    raise exception 'Invalid drill_type.' using errcode = '22023';
+  end if;
+
+  v_answer := lower(regexp_replace(btrim(coalesce(p_answer, '')), '\s+', ' ', 'g'));
+  if v_answer = '' then
+    raise exception 'Answer cannot be empty.' using errcode = '22023';
+  end if;
+
+  select * into v_unit from units where id = p_unit_id;
+  if not found then
+    raise exception 'Unit not found.' using errcode = 'P0002';
+  end if;
+
+  select cohort_id, role into v_cohort_id, v_role from profiles where id = v_user_id;
+  if not found then
+    raise exception 'Profile not found.' using errcode = '42501';
+  end if;
+
+  if not (
+    v_unit.cohort_id is null
+    or v_unit.cohort_id = v_cohort_id
+    or v_role = 'teacher'
+  ) then
+    raise exception 'You do not have access to this unit.' using errcode = '42501';
+  end if;
+
+  if p_drill_type = 'recall' then
+    select elem into v_item
+    from jsonb_array_elements(
+      case when jsonb_typeof(v_unit.words) = 'array' then v_unit.words else '[]'::jsonb end
+    ) as elem
+    where coalesce(nullif(elem->>'id', ''), elem->>'word') = p_item_key
+    limit 1;
+
+    if v_item is null then
+      raise exception 'Item not found in unit.' using errcode = 'P0002';
+    end if;
+
+    v_ok := (
+      v_answer = lower(regexp_replace(btrim(coalesce(v_item->>'word', '')), '\s+', ' ', 'g'))
+      or exists (
+        select 1
+        from jsonb_array_elements_text(
+          case when jsonb_typeof(v_item->'alt') = 'array' then v_item->'alt' else '[]'::jsonb end
+        ) as alt_val
+        where btrim(alt_val) <> ''
+          and v_answer = lower(regexp_replace(btrim(alt_val), '\s+', ' ', 'g'))
+      )
+    );
+  else
+    select elem into v_item
+    from jsonb_array_elements(
+      case when jsonb_typeof(v_unit.blanks) = 'array' then v_unit.blanks else '[]'::jsonb end
+    ) as elem
+    where coalesce(nullif(elem->>'id', ''), elem->>'sentence') = p_item_key
+    limit 1;
+
+    if v_item is null then
+      raise exception 'Item not found in unit.' using errcode = 'P0002';
+    end if;
+
+    v_ok := (
+      v_answer = lower(regexp_replace(btrim(coalesce(v_item->>'answer', '')), '\s+', ' ', 'g'))
+    );
+  end if;
+
+  select history, updated_at
+  into v_prev_history, v_prev_updated_at
+  from progress
+  where user_id = v_user_id
+    and unit_id = p_unit_id
+    and drill_type = p_drill_type
+    and item_key = p_item_key
+  for update;
+
+  if found and p_drill_type = 'recall' and v_prev_updated_at is not null then
+    v_elapsed_ms := floor(extract(epoch from (v_now - v_prev_updated_at)) * 1000)::integer;
+    if v_elapsed_ms < 20000 then
+      v_retry_ms := greatest(1, 20000 - v_elapsed_ms);
+      raise exception 'COOLDOWN_ACTIVE:%:%', v_retry_ms, v_prev_updated_at using errcode = 'P0001';
+    end if;
+  end if;
+
+  if v_prev_history is null or jsonb_typeof(v_prev_history) <> 'array' then
+    v_prev_history := '[]'::jsonb;
+  end if;
+
+  v_required := case when p_drill_type = 'blank' then 3 else 5 end;
+
+  select coalesce(jsonb_agg(val order by ord), '[]'::jsonb)
+  into v_new_history
+  from (
+    select val, ord
+    from (
+      select val, ord
+      from jsonb_array_elements(v_prev_history) with ordinality as t(val, ord)
+      union all
+      select to_jsonb(v_ok), jsonb_array_length(v_prev_history) + 1
+    ) combined
+    order by ord desc
+    limit v_required
+  ) tail;
+
+  v_mastered := (
+    jsonb_array_length(v_new_history) = v_required
+    and not exists (
+      select 1
+      from jsonb_array_elements(v_new_history) as e(val)
+      where e.val <> 'true'::jsonb
+    )
+  );
+  v_mastered_at := case when v_mastered then v_now else null end;
+
+  insert into progress (user_id, unit_id, drill_type, item_key, history, mastered_at, updated_at)
+  values (v_user_id, p_unit_id, p_drill_type, p_item_key, v_new_history, v_mastered_at, v_now)
+  on conflict (user_id, unit_id, drill_type, item_key)
+  do update set
+    history = excluded.history,
+    mastered_at = excluded.mastered_at,
+    updated_at = excluded.updated_at
+  returning updated_at, mastered_at into v_updated_at, v_mastered_at;
+
+  return jsonb_build_object(
+    'ok', v_ok,
+    'history', v_new_history,
+    'mastered_at', v_mastered_at,
+    'updated_at', v_updated_at,
+    'server_now', v_now
+  );
+end;
+$$;
+
+revoke all on function record_attempt(text, text, text, text) from public;
+grant execute on function record_attempt(text, text, text, text) to authenticated;

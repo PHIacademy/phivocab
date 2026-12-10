@@ -6,13 +6,15 @@ import { supabaseBrowser } from '../../lib/supabaseBrowser';
 import {
   BLANK_MASTERY_STREAK,
   RECALL_MASTERY_STREAK,
+  blankItemKey,
   trailingStreak,
+  wordItemKey,
 } from '../../lib/drillConstants';
 import SignOutButton from '../SignOutButton';
 import { StreakStrip } from '../StreakStrip';
 
-async function fetchAllProgressForUsers(supabase, userIds) {
-  if (!userIds.length) return [];
+async function fetchProgressForUser(supabase, userId) {
+  if (!userId) return { rows: [], error: null };
   const PAGE = 1000;
   let all = [];
   let from = 0;
@@ -20,14 +22,15 @@ async function fetchAllProgressForUsers(supabase, userIds) {
     const { data, error } = await supabase
       .from('progress')
       .select('*')
-      .in('user_id', userIds)
+      .eq('user_id', userId)
       .range(from, from + PAGE - 1);
-    if (error || !data || data.length === 0) break;
+    if (error) return { rows: all, error };
+    if (!data || data.length === 0) break;
     all = all.concat(data);
     if (data.length < PAGE) break;
     from += PAGE;
   }
-  return all;
+  return { rows: all, error: null };
 }
 
 export default function DashboardPage() {
@@ -41,6 +44,9 @@ export default function DashboardPage() {
   const [progressByUser, setProgressByUser] = useState({});
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [loadingRoster, setLoadingRoster] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [rosterError, setRosterError] = useState('');
+  const [detailError, setDetailError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -78,36 +84,26 @@ export default function DashboardPage() {
     if (!activeCohort) return;
     let active = true;
     setLoadingRoster(true);
+    setRosterError('');
+    setDetailError('');
     setStudents([]);
     setProgressByUser({});
     setSelectedStudent(null);
 
     (async () => {
       try {
-        const { data } = await supabase
-          .from('profiles')
-          .select('*')
+        const { data, error } = await supabase
+          .from('cohort_progress')
+          .select('user_id, full_name, cohort_id, total_items, attempted_count, mastered_count, last_activity_at, mastery_pct')
           .eq('cohort_id', activeCohort.id)
-          .eq('role', 'student');
+          .order('full_name', { ascending: true });
 
         if (!active) return;
-        const list = data || [];
-        setStudents(list);
-
-        if (list.length === 0) {
+        if (error) {
+          setRosterError(error.message || 'Could not load cohort progress.');
           return;
         }
-
-        const ids = list.map((s) => s.id);
-        const rows = await fetchAllProgressForUsers(supabase, ids);
-        if (!active) return;
-
-        const grouped = {};
-        rows.forEach((r) => {
-          grouped[r.user_id] = grouped[r.user_id] || [];
-          grouped[r.user_id].push(r);
-        });
-        setProgressByUser(grouped);
+        setStudents(data || []);
       } finally {
         if (active) setLoadingRoster(false);
       }
@@ -115,23 +111,31 @@ export default function DashboardPage() {
     return () => { active = false; };
   }, [activeCohort, supabase]);
 
+  useEffect(() => {
+    const targetUserId = selectedStudent?.user_id;
+    if (!targetUserId || progressByUser[targetUserId]) {
+      setLoadingDetail(false);
+      return;
+    }
+    let active = true;
+    setLoadingDetail(true);
+    setDetailError('');
+
+    fetchProgressForUser(supabase, targetUserId).then(({ rows, error }) => {
+      if (!active) return;
+      setLoadingDetail(false);
+      if (error) {
+        setDetailError(error.message || 'Could not load student progress.');
+        return;
+      }
+      setProgressByUser((prev) => ({ ...prev, [targetUserId]: rows }));
+    });
+    return () => { active = false; };
+  }, [selectedStudent, progressByUser, supabase]);
+
   const visibleUnits = activeCohort
     ? units.filter((u) => !u.cohort_id || u.cohort_id === activeCohort.id)
     : units;
-
-  const totalVisibleItems = visibleUnits.reduce(
-    (sum, u) => sum + (u.words || []).length + (u.blanks || []).length,
-    0
-  );
-
-  function masteryPct(userId) {
-    const rows = progressByUser[userId] || [];
-    if (rows.length === 0) return null;
-    if (totalVisibleItems === 0) return 0;
-    const visibleIds = new Set(visibleUnits.map((u) => u.id));
-    const mastered = rows.filter((r) => visibleIds.has(r.unit_id) && r.mastered_at).length;
-    return Math.min(100, Math.round((mastered / totalVisibleItems) * 100));
-  }
 
   if (!cohorts) return <main style={{ padding: 32, color: 'var(--muted)' }}>Loading…</main>;
 
@@ -180,19 +184,25 @@ export default function DashboardPage() {
             })}
           </div>
 
+          {rosterError && (
+            <div className="pv-banner" role="alert" style={{ marginBottom: 12 }}>
+              {rosterError}
+            </div>
+          )}
+
           <div className={selectedStudent ? 'dashGrid dashGrid--split' : 'dashGrid'}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {loadingRoster ? (
                 <p style={{ color: 'var(--muted)', fontSize: 14 }}>Loading roster…</p>
-              ) : students.length === 0 ? (
+              ) : !rosterError && students.length === 0 ? (
                 <p style={{ color: 'var(--muted)', fontSize: 14 }}>No students in this cohort yet.</p>
               ) : null}
               {students.map((s) => {
-                const pct = masteryPct(s.id);
-                const selected = selectedStudent?.id === s.id;
+                const pct = s.mastery_pct;
+                const selected = selectedStudent?.user_id === s.user_id;
                 return (
                   <button
-                    key={s.id}
+                    key={s.user_id}
                     type="button"
                     onClick={() => setSelectedStudent(s)}
                     className="pv-card"
@@ -210,10 +220,10 @@ export default function DashboardPage() {
                     <span
                       style={{
                         fontSize: 12,
-                        color: pct === null ? 'var(--muted)' : pct === 100 ? 'var(--gt)' : 'var(--muted)',
+                        color: pct === null || pct === undefined ? 'var(--muted)' : pct === 100 ? 'var(--gt)' : 'var(--muted)',
                       }}
                     >
-                      {pct === null ? 'no activity' : `${pct}% mastered`}
+                      {pct === null || pct === undefined ? 'no activity' : `${pct}% mastered`}
                     </span>
                   </button>
                 );
@@ -223,7 +233,9 @@ export default function DashboardPage() {
             {selectedStudent && (
               <StudentDetail
                 student={selectedStudent}
-                rows={progressByUser[selectedStudent.id] || []}
+                rows={progressByUser[selectedStudent.user_id] || []}
+                loading={loadingDetail && !progressByUser[selectedStudent.user_id]}
+                error={detailError}
                 units={visibleUnits}
               />
             )}
@@ -240,7 +252,7 @@ export default function DashboardPage() {
   );
 }
 
-function StudentDetail({ student, rows, units }) {
+function StudentDetail({ student, rows, loading, error, units }) {
   const unitMap = new Map(units.map((u) => [u.id, u]));
   const rowsByUnit = {};
   rows.forEach((r) => {
@@ -253,39 +265,46 @@ function StudentDetail({ student, rows, units }) {
   return (
     <div className="pv-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <h2 style={{ margin: 0, fontSize: 16, fontWeight: 500 }}>{student.full_name}</h2>
-      {rows.length === 0 && (
-        <p style={{ color: 'var(--muted)', fontSize: 13.5, margin: 0 }}>No attempts recorded yet.</p>
+      {error && (
+        <div className="pv-banner" role="alert">{error}</div>
       )}
-      {unitsToShow.map((unit) => {
-        const unitRows = rowsByUnit[unit.id] || [];
-        if (rows.length > 0 && unitRows.length === 0 && !unitMap.has(unit.id)) return null;
+      {loading ? (
+        <p style={{ color: 'var(--muted)', fontSize: 13.5, margin: 0 }}>Loading student progress…</p>
+      ) : (
+        <>
+          {!error && rows.length === 0 && (
+            <p style={{ color: 'var(--muted)', fontSize: 13.5, margin: 0 }}>No attempts recorded yet.</p>
+          )}
+          {unitsToShow.map((unit) => {
+            const unitRows = rowsByUnit[unit.id] || [];
+            if (rows.length > 0 && unitRows.length === 0 && !unitMap.has(unit.id)) return null;
 
-        const words = unit.words || [];
-        const blanks = unit.blanks || [];
-        const recallMap = new Map(unitRows.filter((r) => r.drill_type === 'recall').map((r) => [r.item_key, r]));
-        const blankMap = new Map(unitRows.filter((r) => r.drill_type === 'blank').map((r) => [r.item_key, r]));
+            const words = unit.words || [];
+            const blanks = unit.blanks || [];
+            const recallMap = new Map(unitRows.filter((r) => r.drill_type === 'recall').map((r) => [r.item_key, r]));
+            const blankMap = new Map(unitRows.filter((r) => r.drill_type === 'blank').map((r) => [r.item_key, r]));
 
-        const recallCounts = Array.from({ length: RECALL_MASTERY_STREAK + 1 }, () => 0);
-        const workingOn = [];
+            const recallCounts = Array.from({ length: RECALL_MASTERY_STREAK + 1 }, () => 0);
+            const workingOn = [];
 
-        words.forEach((w) => {
-          const row = recallMap.get(w.word);
-          const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(row?.history));
-          recallCounts[streak] += 1;
-          if (row && !row.mastered_at) workingOn.push(w.word);
-        });
+            words.forEach((w) => {
+              const row = recallMap.get(wordItemKey(w)) || recallMap.get(w.word);
+              const streak = Math.min(RECALL_MASTERY_STREAK, trailingStreak(row?.history));
+              recallCounts[streak] += 1;
+              if (row && !row.mastered_at) workingOn.push(w.word);
+            });
 
-        const blankCounts = Array.from({ length: BLANK_MASTERY_STREAK + 1 }, () => 0);
-        blanks.forEach((b) => {
-          const row = blankMap.get(b.sentence);
-          const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(row?.history));
-          blankCounts[streak] += 1;
-          if (row && !row.mastered_at) workingOn.push(b.answer);
-        });
+            const blankCounts = Array.from({ length: BLANK_MASTERY_STREAK + 1 }, () => 0);
+            blanks.forEach((b) => {
+              const row = blankMap.get(blankItemKey(b)) || blankMap.get(b.sentence);
+              const streak = Math.min(BLANK_MASTERY_STREAK, trailingStreak(row?.history));
+              blankCounts[streak] += 1;
+              if (row && !row.mastered_at) workingOn.push(b.answer);
+            });
 
-        return (
-          <div key={unit.id} style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
-            <div style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>{unit.title}</div>
+            return (
+              <div key={unit.id} style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+                <div style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>{unit.title}</div>
             {words.length > 0 && (
               <StreakStrip
                 counts={recallCounts}
@@ -312,9 +331,11 @@ function StudentDetail({ student, rows, units }) {
                 </div>
               </>
             )}
-          </div>
-        );
-      })}
+              </div>
+            );
+          })}
+        </>
+      )}
     </div>
   );
 }

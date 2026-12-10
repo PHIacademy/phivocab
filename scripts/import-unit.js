@@ -6,6 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
 
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -25,6 +26,31 @@ if (!jsonPath) {
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
   auth: { autoRefreshToken: false, persistSession: false },
 });
+
+function normText(s) {
+  return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function attachStableIds(incoming, existing, textField) {
+  const existingById = new Map();
+  const existingByText = new Map();
+  for (const item of existing || []) {
+    if (item?.id) existingById.set(item.id, item.id);
+    const key = normText(item?.[textField]);
+    if (key && item?.id) existingByText.set(key, item.id);
+  }
+
+  return (incoming || []).map((item) => {
+    const jsonId = item?.id && String(item.id).trim();
+    const textKey = normText(item?.[textField]);
+    const preservedId =
+      (jsonId && existingById.get(jsonId)) ||
+      (textKey && existingByText.get(textKey)) ||
+      jsonId ||
+      randomUUID();
+    return { id: preservedId, ...item };
+  });
+}
 
 async function resolveCohortId(cohortName) {
   if (!cohortName) return null;
@@ -63,8 +89,15 @@ async function main() {
     process.exit(1);
   }
 
-  const cohortId = await resolveCohortId(unit.cohort);
-  const createdBy = await resolveTeacherId(unit.createdBy);
+  const [{ data: existingUnit, error: existingErr }, cohortId, createdBy] = await Promise.all([
+    supabase.from('units').select('words, blanks').eq('id', unit.id).maybeSingle(),
+    resolveCohortId(unit.cohort),
+    resolveTeacherId(unit.createdBy),
+  ]);
+  if (existingErr) throw existingErr;
+
+  const words = attachStableIds(unit.words || [], existingUnit?.words || [], 'word');
+  const blanks = attachStableIds(unit.blanks || [], existingUnit?.blanks || [], 'sentence');
 
   const payload = {
     id: unit.id,
@@ -75,8 +108,8 @@ async function main() {
     order: Number(unit.order) || 0,
     zh_gloss: unit.zhGloss || '',
     struct_note: unit.structNote || '',
-    words: unit.words || [],
-    blanks: unit.blanks || [],
+    words,
+    blanks,
     structure_pieces: unit.structurePieces || [],
     structure_skeleton: unit.structureSkeleton || [],
     cohort_id: cohortId,

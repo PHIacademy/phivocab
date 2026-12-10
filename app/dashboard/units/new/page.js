@@ -3,9 +3,14 @@ import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { supabaseBrowser } from '../../../../lib/supabaseBrowser';
+import { makeItemId } from '../../../../lib/drillConstants';
 
-const emptyWord = { pos: '', word: '', def: '', zh: '', ex: '', altText: '' };
-const emptyBlank = { sentence: '', answer: '' };
+function newEmptyWord() {
+  return { id: makeItemId(), pos: '', word: '', def: '', zh: '', ex: '', altText: '' };
+}
+function newEmptyBlank() {
+  return { id: makeItemId(), sentence: '', answer: '' };
+}
 
 function blankGapCount(sentence) {
   return ((sentence || '').match(/______/g) || []).length;
@@ -34,8 +39,8 @@ function UnitBuilderForm() {
   const [order, setOrder] = useState(1);
   const [zhGloss, setZhGloss] = useState('');
   const [structNote, setStructNote] = useState('');
-  const [words, setWords] = useState([{ ...emptyWord }]);
-  const [blanks, setBlanks] = useState([{ ...emptyBlank }]);
+  const [words, setWords] = useState(() => [newEmptyWord()]);
+  const [blanks, setBlanks] = useState(() => [newEmptyBlank()]);
   const [structurePieces, setStructurePieces] = useState(['']);
   const [structureSkeleton, setStructureSkeleton] = useState([
     'Subject',
@@ -94,6 +99,7 @@ function UnitBuilderForm() {
         setWords(
           data.words?.length
             ? data.words.map((w) => ({
+                id: w.id || makeItemId(),
                 pos: w.pos || '',
                 word: w.word || '',
                 def: w.def || '',
@@ -101,9 +107,17 @@ function UnitBuilderForm() {
                 ex: w.ex || '',
                 altText: Array.isArray(w.alt) ? w.alt.join(', ') : '',
               }))
-            : [{ ...emptyWord }]
+            : [newEmptyWord()]
         );
-        setBlanks(data.blanks?.length ? data.blanks : [{ ...emptyBlank }]);
+        setBlanks(
+          data.blanks?.length
+            ? data.blanks.map((b) => ({
+                id: b.id || makeItemId(),
+                sentence: b.sentence || '',
+                answer: b.answer || '',
+              }))
+            : [newEmptyBlank()]
+        );
         setStructurePieces(data.structure_pieces?.length ? data.structure_pieces : ['']);
         setStructureSkeleton(data.structure_skeleton?.length ? data.structure_skeleton : ['']);
         setCohortId(data.cohort_id || '');
@@ -232,6 +246,7 @@ function UnitBuilderForm() {
         .map((s) => s.trim())
         .filter(Boolean);
       const out = {
+        id: w.id || makeItemId(),
         pos: w.pos.trim(),
         word: w.word.trim(),
         def: w.def.trim(),
@@ -243,6 +258,7 @@ function UnitBuilderForm() {
     });
 
     const formattedBlanks = activeBlanks.map((b) => ({
+      id: b.id || makeItemId(),
       sentence: b.sentence.trim(),
       answer: b.answer.trim(),
     }));
@@ -587,7 +603,7 @@ function UnitBuilderForm() {
             onClick={() => {
               markDirty();
               const nextIdx = words.length;
-              setWords((ws) => [...ws, { ...emptyWord }]);
+              setWords((ws) => [...ws, newEmptyWord()]);
               setOpenWordIdx(nextIdx);
             }}
           >
@@ -707,7 +723,7 @@ function UnitBuilderForm() {
           })}
 
           <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-            Progress is tracked per sentence, so editing a sentence's text starts it again from zero.
+            Each sentence keeps a stable ID, so fixing typos won&apos;t reset student progress.
           </div>
 
           <button
@@ -716,7 +732,7 @@ function UnitBuilderForm() {
             onClick={() => {
               markDirty();
               const nextIdx = blanks.length;
-              setBlanks((bs) => [...bs, { ...emptyBlank }]);
+              setBlanks((bs) => [...bs, newEmptyBlank()]);
               setOpenBlankIdx(nextIdx);
             }}
           >

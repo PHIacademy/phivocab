@@ -1,12 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { supabaseBrowser } from '../../lib/supabaseBrowser';
-import {
-  BLANK_MASTERY_STREAK,
-  RECALL_MASTERY_STREAK,
-  isMastered,
-  nextHistory,
-} from '../../lib/drillConstants';
+import { blankItemKey, wordItemKey } from '../../lib/drillConstants';
 import SignOutButton from '../SignOutButton';
 import { UnitDrill } from '../UnitDrill';
 
@@ -24,6 +19,7 @@ export default function DrillPage() {
   const [openState, setOpenState] = useState(null); // { unit, initialTab }
   const [allProgress, setAllProgress] = useState([]);
   const [saveError, setSaveError] = useState('');
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -55,48 +51,67 @@ export default function DrillPage() {
     return allProgress.filter((r) => r.unit_id === unitId);
   }
 
+  function findProgressRow(unitId, drillType, itemKey) {
+    return allProgress.find(
+      (r) => r.unit_id === unitId && r.drill_type === drillType && r.item_key === itemKey
+    );
+  }
+
   function histFor(drillType, itemKey) {
     if (!openState?.unit) return [];
-    const row = allProgress.find(
-      (r) => r.unit_id === openState.unit.id && r.drill_type === drillType && r.item_key === itemKey
-    );
+    const row = findProgressRow(openState.unit.id, drillType, itemKey);
     return row ? row.history : [];
   }
 
   function lastAttemptAt(drillType, itemKey) {
     if (!openState?.unit) return 0;
-    const row = allProgress.find(
-      (r) => r.unit_id === openState.unit.id && r.drill_type === drillType && r.item_key === itemKey
-    );
-    return row?.updated_at ? new Date(row.updated_at).getTime() : 0;
+    const row = findProgressRow(openState.unit.id, drillType, itemKey);
+    if (!row?.updated_at) return 0;
+    return new Date(row.updated_at).getTime() - serverClockOffsetMs;
   }
 
-  async function recordAttempt(drillType, itemKey, ok) {
+  async function recordAttempt(drillType, itemKey, answer) {
     if (!openState?.unit || !userId) return null;
     setSaveError('');
-    const prevHist = histFor(drillType, itemKey);
-    const hist = nextHistory(prevHist, ok, drillType);
-    const requiredStreak = drillType === 'blank' ? BLANK_MASTERY_STREAK : RECALL_MASTERY_STREAK;
-    const mastered = isMastered(hist, requiredStreak);
-    const updatedAt = new Date().toISOString();
     const unitId = openState.unit.id;
 
-    const { error } = await supabase.from('progress').upsert(
-      {
-        user_id: userId,
-        unit_id: unitId,
-        drill_type: drillType,
-        item_key: itemKey,
-        history: hist,
-        mastered_at: mastered ? updatedAt : null,
-        updated_at: updatedAt,
-      },
-      { onConflict: 'user_id,unit_id,drill_type,item_key' }
-    );
-
-    if (error) {
-      setSaveError(`Could not save your answer: ${error.message}`);
+    let res;
+    let payload;
+    try {
+      res = await fetch('/api/attempt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unitId, drillType, itemKey, answer }),
+      });
+      payload = await res.json().catch(() => ({}));
+    } catch (err) {
+      setSaveError(`Could not save your answer: ${err?.message || 'Network error'}`);
       return null;
+    }
+
+    if (res.status === 429) {
+      if (payload?.updatedAt) {
+        setAllProgress((rows) =>
+          rows.map((r) =>
+            r.unit_id === unitId && r.drill_type === drillType && r.item_key === itemKey
+              ? { ...r, updated_at: payload.updatedAt }
+              : r
+          )
+        );
+      }
+      return { cooldown: true, retryAfterMs: payload?.retryAfterMs || 20000 };
+    }
+
+    if (!res.ok) {
+      setSaveError(`Could not save your answer: ${payload?.error || `HTTP ${res.status}`}`);
+      return null;
+    }
+
+    if (payload.server_now) {
+      const serverMs = new Date(payload.server_now).getTime();
+      if (!Number.isNaN(serverMs)) {
+        setServerClockOffsetMs(serverMs - Date.now());
+      }
     }
 
     setAllProgress((rows) => {
@@ -109,13 +124,19 @@ export default function DrillPage() {
           unit_id: unitId,
           drill_type: drillType,
           item_key: itemKey,
-          history: hist,
-          mastered_at: mastered ? updatedAt : null,
-          updated_at: updatedAt,
+          history: payload.history,
+          mastered_at: payload.mastered_at,
+          updated_at: payload.updated_at,
         },
       ];
     });
-    return hist;
+
+    return {
+      ok: Boolean(payload.ok),
+      history: payload.history,
+      masteredAt: payload.mastered_at,
+      updatedAt: payload.updated_at,
+    };
   }
 
   if (!units) return <Centered>Loading…</Centered>;
@@ -154,8 +175,14 @@ export default function DrillPage() {
     const rows = progressForUnit(continueUnit.id);
     const words = continueUnit.words || [];
     const blanks = continueUnit.blanks || [];
-    const masteredWords = rows.filter((r) => r.drill_type === 'recall' && r.mastered_at).length;
-    const masteredBlanks = rows.filter((r) => r.drill_type === 'blank' && r.mastered_at).length;
+    const wordKeySet = new Set(words.map(wordItemKey));
+    const blankKeySet = new Set(blanks.map(blankItemKey));
+    const masteredWords = rows.filter(
+      (r) => r.drill_type === 'recall' && r.mastered_at && wordKeySet.has(r.item_key)
+    ).length;
+    const masteredBlanks = rows.filter(
+      (r) => r.drill_type === 'blank' && r.mastered_at && blankKeySet.has(r.item_key)
+    ).length;
     const leftWords = Math.max(0, words.length - masteredWords);
     const leftBlanks = Math.max(0, blanks.length - masteredBlanks);
 
@@ -231,10 +258,18 @@ export default function DrillPage() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {units.map((u) => {
           const rows = progressForUnit(u.id);
-          const wordCount = (u.words || []).length;
-          const blankCount = (u.blanks || []).length;
-          const masteredWords = rows.filter((r) => r.drill_type === 'recall' && r.mastered_at).length;
-          const masteredBlanks = rows.filter((r) => r.drill_type === 'blank' && r.mastered_at).length;
+          const words = u.words || [];
+          const blanks = u.blanks || [];
+          const wordCount = words.length;
+          const blankCount = blanks.length;
+          const wordKeySet = new Set(words.map(wordItemKey));
+          const blankKeySet = new Set(blanks.map(blankItemKey));
+          const masteredWords = rows.filter(
+            (r) => r.drill_type === 'recall' && r.mastered_at && wordKeySet.has(r.item_key)
+          ).length;
+          const masteredBlanks = rows.filter(
+            (r) => r.drill_type === 'blank' && r.mastered_at && blankKeySet.has(r.item_key)
+          ).length;
           const wordPct = wordCount > 0 ? Math.round((masteredWords / wordCount) * 100) : 0;
           const blankPct = blankCount > 0 ? Math.round((masteredBlanks / blankCount) * 100) : 0;
 

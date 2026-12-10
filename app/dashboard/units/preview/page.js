@@ -3,7 +3,13 @@ import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { supabaseBrowser } from '../../../../lib/supabaseBrowser';
-import { nextHistory } from '../../../../lib/drillConstants';
+import {
+  blankItemKey,
+  isRecallCorrect,
+  nextHistory,
+  normalizeAnswer,
+  wordItemKey,
+} from '../../../../lib/drillConstants';
 import { UnitDrill } from '../../../UnitDrill';
 
 export default function PreviewPage() {
@@ -50,12 +56,25 @@ function PreviewUnit() {
     return localHist[`${drillType}:${itemKey}`]?.updatedAt || 0;
   }
 
-  async function recordAttempt(drillType, itemKey, ok) {
+  async function recordAttempt(drillType, itemKey, answer) {
+    if (!unit) return null;
+    let ok = false;
+    if (drillType === 'recall') {
+      const wordObj = (unit.words || []).find((w) => wordItemKey(w) === itemKey);
+      if (!wordObj) return null;
+      ok = isRecallCorrect(answer, wordObj);
+    } else {
+      const blankObj = (unit.blanks || []).find((b) => blankItemKey(b) === itemKey);
+      if (!blankObj) return null;
+      ok = normalizeAnswer(answer) === normalizeAnswer(blankObj.answer);
+    }
+
     const key = `${drillType}:${itemKey}`;
     const prev = localHist[key]?.history || [];
     const hist = nextHistory(prev, ok, drillType);
-    setLocalHist((h) => ({ ...h, [key]: { history: hist, updatedAt: Date.now() } }));
-    return hist;
+    const updatedAt = Date.now();
+    setLocalHist((h) => ({ ...h, [key]: { history: hist, updatedAt } }));
+    return { ok, history: hist, updatedAt };
   }
 
   if (!unitId) return <main style={{ padding: 32, color: 'var(--muted)' }}>No unit specified.</main>;

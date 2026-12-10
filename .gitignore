@@ -7,3 +7,4 @@ scripts/roster*.csv
 !scripts/roster.example.csv
 images/original/
 build-doc/
+supabase/phase2-migration.sql
